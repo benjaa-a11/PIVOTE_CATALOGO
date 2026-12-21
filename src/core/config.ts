@@ -32,32 +32,29 @@ export const RETRY_BASE_MS = 500;
 /** Pausa entre lotes, en ms. Scrape bajo demanda: nunca en bucle continuo. */
 export const BATCH_PAUSE_MS = 120;
 
-export const R2_KEYS = {
-  /** Shards NDJSON de títulos enriquecidos. */
-  titleShard: (jobId: string, index: number) =>
-    `jobs/${jobId}/titles/${String(index).padStart(5, '0')}.ndjson`,
-  /** Shards NDJSON de episodios enriquecidos. */
-  episodeShard: (jobId: string, index: number) =>
-    `jobs/${jobId}/episodes/${String(index).padStart(5, '0')}.ndjson`,
-  /** Shards NDJSON de descubrimiento. */
-  listShard: (jobId: string, type: string, index: number) =>
-    `jobs/${jobId}/lists/${type}/${String(index).padStart(5, '0')}.ndjson`,
-  /** Estado publicado del job. */
-  jobState: (jobId: string) => `jobs/${jobId}/state.json`,
-  /** Artefactos finales. */
+/** Claves lógicas de los artefactos publicados. */
+export const ARTIFACT_KEYS = {
   catalog: 'catalog/catalog.json',
   movies: 'catalog/movies.json',
   series: 'catalog/series.json',
   index: 'catalog/index.json',
   manifest: 'catalog/manifest.json',
+  listShard: (jobId: string, type: string, index: number) =>
+    `jobs/${jobId}/lists/${type}/${String(index).padStart(5, '0')}.ndjson`,
+  jobState: (jobId: string) => `jobs/${jobId}/state.json`,
+  titleShard: (jobId: string, index: number) =>
+    `jobs/${jobId}/titles/${String(index).padStart(5, '0')}.ndjson`,
 } as const;
 
 export const KV_KEYS = {
-  catalog: 'catalog:latest',
-  index: 'index:latest',
-  manifest: 'manifest:latest',
+  catalog: 'catalog/catalog.json',
+  movies: 'catalog/movies.json',
+  series: 'catalog/series.json',
+  index: 'catalog/index.json',
+  manifest: 'catalog/manifest.json',
   state: 'scrape:state',
   lastRun: 'scrape:lastRun',
+  meta: 'catalog:meta',
 } as const;
 
 export const CACHE_TTL_SECONDS = 300;

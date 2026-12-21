@@ -1,12 +1,13 @@
 /**
- * Orquestación del scrape por fases. Storage-agnóstico: funciona igual sobre R2
- * (Cloudflare Workflow) que sobre disco (CLI local), porque todo se guarda en
+ * Orquestación del scrape por fases. Storage-agnóstico: funciona igual sobre
+ * disco (CLI local) que sobre almacenamiento remoto, porque todo se guarda en
  * shards NDJSON y los pasos devuelven solo resúmenes pequeños.
  */
 
 import {
   DEFAULT_CONCURRENCY, DEFAULT_EPISODE_BATCH, DEFAULT_LIST_BATCH, DEFAULT_TITLE_BATCH,
-  LIST_ENDPOINTS, R2_KEYS,
+  ARTIFACT_KEYS,
+  LIST_ENDPOINTS,
 } from './config.ts';
 import { fetchJson, fetchText, mapLimit } from './http.ts';
 import {
@@ -57,17 +58,17 @@ function parseNdjson<T>(raw: string | null): T[] {
 }
 
 async function readState(store: PipelineStore, jobId: string): Promise<JobState> {
-  const raw = await store.get(R2_KEYS.jobState(jobId));
+  const raw = await store.get(ARTIFACT_KEYS.jobState(jobId));
   if (!raw) throw new Error(`Estado de job no encontrado: ${jobId}`);
   return JSON.parse(raw) as JobState;
 }
 
 async function writeState(store: PipelineStore, state: JobState): Promise<void> {
-  await store.put(R2_KEYS.jobState(state.jobId), JSON.stringify(state));
+  await store.put(ARTIFACT_KEYS.jobState(state.jobId), JSON.stringify(state));
 }
 
 export function stateKey(jobId: string): string {
-  return R2_KEYS.jobState(jobId);
+  return ARTIFACT_KEYS.jobState(jobId);
 }
 
 /** Fase 1: crea el job y descubre el número de páginas de cada sección. */
@@ -85,11 +86,11 @@ export async function initJob(
   const seriesFirst = parseListPage(seriesHtml, LIST_ENDPOINTS.series);
 
   await store.put(
-    R2_KEYS.listShard(jobId, 'movie', 0),
+    ARTIFACT_KEYS.listShard(jobId, 'movie', 0),
     ndjson(movieFirst.items),
   );
   await store.put(
-    R2_KEYS.listShard(jobId, 'series', 0),
+    ARTIFACT_KEYS.listShard(jobId, 'series', 0),
     ndjson(seriesFirst.items),
   );
 
@@ -146,7 +147,7 @@ export async function discoverBatch(
   });
 
   const flat = items.flat();
-  await store.put(R2_KEYS.listShard(jobId, type, batchIndex + 1), ndjson(flat));
+  await store.put(ARTIFACT_KEYS.listShard(jobId, type, batchIndex + 1), ndjson(flat));
   state.discovered[type] += flat.length;
   state.errors += errors;
   await writeState(store, state);
@@ -236,7 +237,7 @@ export async function enrichBatch(
   });
 
   const valid = entries.filter((e): e is CatalogEntry => e !== null);
-  await store.put(R2_KEYS.titleShard(jobId, batchIndex), ndjson(valid));
+  await store.put(ARTIFACT_KEYS.titleShard(jobId, batchIndex), ndjson(valid));
   state.processed += valid.length;
   state.errors += errors;
   await writeState(store, state);
@@ -281,11 +282,11 @@ export async function assemble(
     files,
   };
   const manifestRaw = JSON.stringify(manifest);
-  await store.put(R2_KEYS.manifest, manifestRaw);
+  await store.put(ARTIFACT_KEYS.manifest, manifestRaw);
 
-  // Ficha individual por título: consultas O(1) sin cargar el catálogo completo.
+  // Ficha individual por título (misma convención que la API remota).
   await mapLimit([...catalog.movies, ...catalog.series], 12, async (title) => {
-    await store.put(`titles/${title.type}/${title.slug}.json`, JSON.stringify(title));
+    await store.put(`title:${title.type}:${title.slug}`, JSON.stringify(title));
   });
 
   state.phase = 'done';

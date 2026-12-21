@@ -1,5 +1,5 @@
 /**
- * Runner local: ejecuta EXACTAMENTE el mismo pipeline que el Workflow.
+ * Runner local: ejecuta el mismo pipeline por fases que la API remota.
  * Útil para validar, generar el catálogo por primera vez o recuperarse de un fallo.
  *
  *   node scripts/scrape.mjs --mode=full
@@ -13,7 +13,7 @@ import {
   assemble, buildQueue, discoverBatch, enrichBatch, initJob, queueKey,
   stateKey,
 } from '../src/core/pipeline.ts';
-import { BATCH_PAUSE_MS, R2_KEYS } from '../src/core/config.ts';
+import { ARTIFACT_KEYS, BATCH_PAUSE_MS } from '../src/core/config.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CACHE = path.join(ROOT, '.cache');
@@ -86,7 +86,7 @@ if (await exists(stateKey(jobId))) {
 
 for (const type of ['movie', 'series']) {
   for (let i = 0; i < state.listBatches[type]; i++) {
-    const key = R2_KEYS.listShard(jobId, type, i + 1);
+    const key = ARTIFACT_KEYS.listShard(jobId, type, i + 1);
     if (await exists(key)) continue;
     const result = await discoverBatch(store, jobId, type, i);
     log('discover', `${type} lote ${i + 1}/${state.listBatches[type]}: ${result.processed} títulos, ${result.errors} errores`);
@@ -102,7 +102,7 @@ if (!state.titleBatches || !(await exists(queueKey(jobId, 0)))) {
 let planned = state.titleBatches;
 if (sample && planned > Math.ceil(sample / 40)) planned = Math.ceil(sample / 40);
 for (let i = 0; i < planned; i++) {
-  if (await exists(R2_KEYS.titleShard(jobId, i))) continue;
+  if (await exists(ARTIFACT_KEYS.titleShard(jobId, i))) continue;
   const result = await enrichBatch(store, jobId, i);
   log('enrich', `lote ${i + 1}/${planned}: ${result.processed} títulos, ${result.errors} errores`);
   await pause();
@@ -111,9 +111,9 @@ for (let i = 0; i < planned; i++) {
 if (!sample) {
   const meta = await assemble(store, jobId);
   for (const [key, name] of [
-    [R2_KEYS.catalog, 'catalog.json'], [R2_KEYS.movies, 'movies.json'],
-    [R2_KEYS.series, 'series.json'], [R2_KEYS.index, 'index.json'],
-    [R2_KEYS.manifest, 'manifest.json'],
+    [ARTIFACT_KEYS.catalog, 'catalog.json'], [ARTIFACT_KEYS.movies, 'movies.json'],
+    [ARTIFACT_KEYS.series, 'series.json'], [ARTIFACT_KEYS.index, 'index.json'],
+    [ARTIFACT_KEYS.manifest, 'manifest.json'],
   ]) {
     const value = await store.get(key);
     if (value) await fs.writeFile(path.join(OUT, name), value, 'utf8');

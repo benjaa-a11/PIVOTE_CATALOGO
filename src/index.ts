@@ -1,11 +1,9 @@
+import type { ExecutionContext } from '@cloudflare/workers-types';
 import { handleRequest } from './worker/api.ts';
 import type { Env } from './worker/env.ts';
-import { CatalogScrapeWorkflow } from './worker/workflow.ts';
-
-export { CatalogScrapeWorkflow };
 
 export default {
-  fetch(request: Request, env: Env): Promise<Response> {
-    return handleRequest(request, env);
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return handleRequest(request, env, ctx);
   },
 };

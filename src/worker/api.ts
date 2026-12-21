@@ -1,8 +1,12 @@
-/** API pública de solo lectura + endpoints administrativos de disparo manual. */
+/** API pública + endpoints administrativos. Todo en D1/KV (plan gratuito). */
 
-import { KV_KEYS, R2_KEYS } from '../core/config.ts';
-import { readIndexFromR2, type Env } from './env.ts';
+import type { ExecutionContext } from '@cloudflare/workers-types';
+import { KV_KEYS } from './env.ts';
+import type { Env } from './env.ts';
 import type { TitleStub } from '../core/types.ts';
+import {
+  cancelJob, getJobStatus, resumeJob, startJob,
+} from './engine.ts';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
 
@@ -36,31 +40,37 @@ function isAuthorized(request: Request, env: Env): boolean {
   return Boolean(env.ADMIN_TOKEN) && header === expected;
 }
 
-async function serveR2(
+function etagFor(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `"${(hash >>> 0).toString(16)}"`;
+}
+
+async function serveCachedJson(
   env: Env,
   request: Request,
   key: string,
   fallbackName: string,
 ): Promise<Response> {
-  const object = await env.CATALOG_BUCKET.get(key);
-  if (!object) {
-    return new Response(JSON.stringify({
-      ok: false,
-      error: `${fallbackName} no disponible todavía. Ejecuta un scrape primero.`,
-    }), { status: 404, headers: { ...JSON_HEADERS, ...cors(request, env) } });
+  const raw = await env.CATALOG_CACHE.get(key);
+  if (!raw) {
+    return error(`${fallbackName} no disponible todavía. Ejecuta un scrape primero.`, request, env, 404);
   }
+  const etag = etagFor(raw);
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': String(object.size),
-    ETag: object.httpEtag,
+    ...JSON_HEADERS,
+    ETag: etag,
     'Cache-Control': 'public, max-age=300, stale-while-revalidate=86400',
     'X-Content-Type-Options': 'nosniff',
     ...cors(request, env),
   };
-  if (request.headers.get('If-None-Match') === object.httpEtag) {
+  if (request.headers.get('If-None-Match') === etag) {
     return new Response(null, { status: 304, headers });
   }
-  return new Response(object.body as ReadableStream, { status: 200, headers });
+  return new Response(raw, { status: 200, headers });
 }
 
 function normalize(text: string): string {
@@ -69,13 +79,8 @@ function normalize(text: string): string {
 
 async function getIndex(env: Env): Promise<{ items: TitleStub[] } | null> {
   const cached = await env.CATALOG_CACHE.get(KV_KEYS.index);
-  if (cached) {
-    try { return JSON.parse(cached) as { items: TitleStub[] }; } catch { /* fallback */ }
-  }
-  const fromR2 = await readIndexFromR2(env);
-  return fromR2 && typeof fromR2 === 'object' && 'items' in fromR2
-    ? (fromR2 as { items: TitleStub[] })
-    : null;
+  if (!cached) return null;
+  try { return JSON.parse(cached) as { items: TitleStub[] }; } catch { return null; }
 }
 
 async function handleSearch(request: Request, env: Env, url: URL): Promise<Response> {
@@ -108,7 +113,35 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
   }, request, env);
 }
 
-async function handleAdmin(request: Request, env: Env, url: URL): Promise<Response> {
+function jobView(job: NonNullable<Awaited<ReturnType<typeof getJobStatus>>>) {
+  return {
+    jobId: job.id,
+    mode: job.mode,
+    phase: job.phase,
+    status: job.finished === 1 ? (job.phase === 'done' ? 'complete' : job.phase) : 'running',
+    startedAt: job.started_at,
+    updatedAt: job.updated_at,
+    discovered: {
+      movies: job.discovered_movie,
+      series: job.discovered_series,
+    },
+    processed: {
+      titles: job.processed_titles,
+      episodes: job.processed_episodes,
+    },
+    errors: job.errors,
+    finished: job.finished === 1,
+    meta: job.meta ? JSON.parse(job.meta) : null,
+  };
+}
+
+/** Requiere ADMIN_TOKEN para todo lo que dispare o cancele trabajo. */
+async function handleAdmin(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  url: URL,
+): Promise<Response> {
   if (!isAuthorized(request, env)) {
     return error('No autorizado. Envía Authorization: Bearer <ADMIN_TOKEN>.', request, env, 401);
   }
@@ -116,9 +149,9 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
   const parts = url.pathname.split('/').filter(Boolean);
   const method = request.method;
 
-  // POST /api/scrape -> dispara un job nuevo
+  // POST /api/scrape -> crea job manual
   if (parts.length === 2 && method === 'POST') {
-    let body: { mode?: string; label?: string } = {};
+    let body: { mode?: string } = {};
     try { body = (await request.json()) as typeof body; } catch { /* body opcional */ }
     const mode = body.mode === 'lite' ? 'lite' : 'full';
 
@@ -128,54 +161,66 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
       return error(`Ya hay un scrape activo (${state.activeJobId ?? 'desconocido'}).`, request, env, 409);
     }
 
-    const jobId = `scrape-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
-    await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'running', activeJobId: jobId }));
     try {
-      const instance = await env.SCRAPE_WORKFLOW.create({
-        id: jobId,
-        params: { mode, label: body.label ?? null },
-      });
+      const job = await startJob(env, request, ctx, mode);
       return json({
         ok: true,
-        jobId: instance.id,
+        jobId: job.jobId,
         mode,
         status: 'running',
-        statusUrl: `/api/scrape/${instance.id}`,
-        note: 'El scrape NO se ejecuta automáticamente. Solo corre tras esta llamada.',
+        statusUrl: `/api/scrape/${job.jobId}`,
+        note: 'El scrape NO corre por cron: avanza por pasos manuales encadenados.',
       }, request, env, 202);
     } catch (failure) {
       await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'idle', activeJobId: null }));
-      return error(`No se pudo iniciar el workflow: ${String(failure)}`, request, env, 500);
+      return error(`No se pudo iniciar el job: ${String(failure)}`, request, env, 500);
     }
   }
 
-  // GET /api/scrape/:id -> estado durable del workflow
+  // GET /api/scrape/:id -> estado del job en D1
   if (parts.length === 3 && method === 'GET') {
-    try {
-      const instance = await env.SCRAPE_WORKFLOW.get(parts[2]!);
-      return json({ ok: true, jobId: instance.id, status: await instance.status() }, request, env);
-    } catch {
-      return error('Job no encontrado.', request, env, 404);
-    }
+    const job = await getJobStatus(env, parts[2]!);
+    if (!job) return error('Job no encontrado.', request, env, 404);
+    return json({ ok: true, job: jobView(job) }, request, env);
   }
 
   // POST /api/scrape/:id/cancel -> cancelación manual
   if (parts.length === 4 && parts[3] === 'cancel' && method === 'POST') {
-    try {
-      const instance = await env.SCRAPE_WORKFLOW.get(parts[2]!);
-      await instance.terminate();
-      await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'idle', activeJobId: null }));
-      return json({ ok: true, jobId: instance.id, status: 'terminated' }, request, env);
-    } catch {
-      return error('No se pudo cancelar el job.', request, env, 404);
-    }
+    const cancelled = await cancelJob(env, parts[2]!);
+    if (!cancelled) return error('Job no encontrado.', request, env, 404);
+    return json({ ok: true, jobId: parts[2], status: 'cancelled' }, request, env);
+  }
+
+  // POST /api/scrape/:id/resume -> reanudar job cancelado/fallido/detenido
+  if (parts.length === 4 && parts[3] === 'resume' && method === 'POST') {
+    const resumed = await resumeJob(env, request, ctx, parts[2]!);
+    if (!resumed) return error('Job no encontrado o ya finalizado.', request, env, 404);
+    return json({ ok: true, jobId: parts[2], status: 'running' }, request, env);
   }
 
   return error('Ruta no reconocida.', request, env, 404);
 }
 
+/** Paso interno: lo llama el propio Worker mediante ctx.waitUntil(). */
+async function handleStep(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const token = request.headers.get('X-Internal-Token') ?? '';
+  if (!token) return error('Token interno requerido.', request, env, 401);
+
+  let body: { jobId?: string } = {};
+  try { body = (await request.json()) as typeof body; } catch { /* inválido */ }
+  if (!body.jobId) return error('jobId requerido.', request, env, 400);
+
+  const { runStep } = await import('./engine.ts');
+  await runStep(env, request, ctx, body.jobId, token);
+  return json({ ok: true, advanced: body.jobId }, request, env);
+}
+
 /** Router principal. */
-export async function handleRequest(request: Request, env: Env): Promise<Response> {
+export async function handleRequest(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
 
@@ -187,68 +232,83 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return json({
       ok: true,
       service: 'Pivote · Pelisplushd Catalog API',
-      version: '1.0.0',
+      version: '1.1.0',
       mode: 'on-demand',
+      storage: 'D1 + KV (free plan)',
       endpoints: [
         'GET /api/meta', 'GET /api/status', 'GET /api/search?q=', 'GET /api/index',
         'GET /api/catalog', 'GET /api/catalog/movies', 'GET /api/catalog/series',
         'GET /api/title/:type/:slug', 'GET /api/file/:name',
         'POST /api/scrape', 'GET /api/scrape/:id', 'POST /api/scrape/:id/cancel',
+        'POST /api/scrape/:id/resume',
       ],
     }, request, env);
   }
 
   if (path === '/api/status') {
-    const [lastRun, state, manifest] = await Promise.all([
+    const [lastRun, state, manifest, meta] = await Promise.all([
       env.CATALOG_CACHE.get(KV_KEYS.lastRun),
       env.CATALOG_CACHE.get(KV_KEYS.state),
       env.CATALOG_CACHE.get(KV_KEYS.manifest),
+      env.CATALOG_CACHE.get(KV_KEYS.meta),
     ]);
     return json({
       ok: true,
       state: state ? JSON.parse(state) : { status: 'idle' },
       lastRun: lastRun ? JSON.parse(lastRun) : null,
       manifest: manifest ? JSON.parse(manifest) : null,
+      meta: meta ? JSON.parse(meta) : null,
     }, request, env);
   }
 
   if (path === '/api/meta') {
-    const object = await env.CATALOG_BUCKET.get(R2_KEYS.catalog);
-    if (!object) return error('Catálogo no generado todavía.', request, env, 404);
-    const { meta } = await object.json<{ meta: unknown }>();
-    return json(meta, request, env);
+    const meta = await env.CATALOG_CACHE.get(KV_KEYS.meta);
+    if (!meta) return error('Catálogo no generado todavía.', request, env, 404);
+    return json(JSON.parse(meta), request, env);
   }
 
   if (path === '/api/search') return handleSearch(request, env, url);
 
-  if (path === '/api/index') return serveR2(env, request, R2_KEYS.index, 'Índice');
-  if (path === '/api/catalog') return serveR2(env, request, R2_KEYS.catalog, 'Catálogo');
-  if (path === '/api/catalog/movies') return serveR2(env, request, R2_KEYS.movies, 'Películas');
-  if (path === '/api/catalog/series') return serveR2(env, request, R2_KEYS.series, 'Series');
+  if (path === '/api/index') {
+    return serveCachedJson(env, request, KV_KEYS.index, 'Índice');
+  }
+  if (path === '/api/catalog') {
+    return serveCachedJson(env, request, KV_KEYS.catalog, 'Catálogo');
+  }
+  if (path === '/api/catalog/movies') {
+    return serveCachedJson(env, request, KV_KEYS.movies, 'Películas');
+  }
+  if (path === '/api/catalog/series') {
+    return serveCachedJson(env, request, KV_KEYS.series, 'Series');
+  }
 
   if (path.startsWith('/api/file/')) {
     const name = path.slice('/api/file/'.length);
     const allowed: Record<string, string> = {
-      'catalog.json': R2_KEYS.catalog,
-      'movies.json': R2_KEYS.movies,
-      'series.json': R2_KEYS.series,
-      'index.json': R2_KEYS.index,
-      'manifest.json': R2_KEYS.manifest,
+      'catalog.json': KV_KEYS.catalog,
+      'movies.json': KV_KEYS.movies,
+      'series.json': KV_KEYS.series,
+      'index.json': KV_KEYS.index,
+      'manifest.json': KV_KEYS.manifest,
     };
     const key = allowed[name];
     if (!key) return error('Archivo no permitido.', request, env, 404);
-    return serveR2(env, request, key, name);
+    return serveCachedJson(env, request, key, name);
   }
 
   const titleMatch = /^\/api\/title\/(movie|series)\/([^/]+)$/.exec(path);
   if (titleMatch) {
     let slug = titleMatch[2]!;
     try { slug = decodeURIComponent(slug); } catch { /* se usa tal cual */ }
-    return serveR2(env, request, `titles/${titleMatch[1]}/${slug}.json`, 'Título');
+    return serveCachedJson(env, request, `title:${titleMatch[1]}:${slug}`, 'Título');
+  }
+
+  if (path === '/api/scrape/step' && request.method === 'POST') {
+    return handleStep(request, env, ctx);
   }
 
   if (path === '/api/scrape' || path.startsWith('/api/scrape/')) {
-    return handleAdmin(request, env, url);
+    return handleAdmin(request, env, ctx, url);
   }
 
   return error('Endpoint no encontrado.', request, env, 404);

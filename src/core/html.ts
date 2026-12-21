@@ -115,6 +115,11 @@ export function absoluteUrl(value: string | null | undefined, origin: string): s
   }
 }
 
+/** Normaliza texto para búsquedas insensibles a mayúsculas y acentos. */
+export function normalizeSearch(value: string): string {
+  return value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
 /** Hash FNV-1a de 32 bits en hexadecimal (trazabilidad ligera, no seguridad). */
 export function shortHash(value: string): string {
   let h = 0x811c9dc5;

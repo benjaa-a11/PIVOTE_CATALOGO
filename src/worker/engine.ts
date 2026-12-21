@@ -1,0 +1,511 @@
+/**
+ * Pipeline para el plan gratuito de Cloudflare.
+ * No usa R2 ni Workflows: cada invocación hace poco trabajo, guarda en D1 y
+ * encadena la siguiente con ctx.waitUntil(). El scrape sigue siendo manual.
+ */
+
+import type { D1Database, ExecutionContext } from '@cloudflare/workers-types';
+import { LIST_ENDPOINTS, SOURCE_ORIGIN } from '../core/config.ts';
+import { normalizeSearch } from '../core/html.ts';
+import { fetchJson, fetchText } from '../core/http.ts';
+import { makeTitle, serializeArtifacts } from '../core/normalize.ts';
+import { parseDetail, parseEpisodePayload, parseListPage } from '../core/parse.ts';
+import type { ListingItem } from '../core/parse.ts';
+import type {
+  Catalog, CatalogManifest, CatalogMeta, Episode, ManifestFile, Title, TitleType,
+} from '../core/types.ts';
+import { SCHEMA_VERSION } from '../core/types.ts';
+import { KV_KEYS, type Env } from './env.ts';
+import { ensureSchema } from './schema.ts';
+
+/** Lotes pequeños: 10 ms de CPU y 50 subrequests por invocación en Free. */
+const LIST_BATCH = 8;
+const TITLE_BATCH = 6;
+const EPISODE_BATCH = 30;
+
+type Phase = 'discover' | 'enrichTitles' | 'enrichEpisodes' | 'assemble' | 'done' | 'cancelled' | 'error';
+
+export interface JobRow {
+  id: string;
+  mode: 'full' | 'lite';
+  phase: Phase;
+  run_token: string;
+  started_at: string;
+  updated_at: string;
+  max_movie_pages: number;
+  max_series_pages: number;
+  movie_page: number;
+  series_page: number;
+  discovered_movie: number;
+  discovered_series: number;
+  title_cursor: string;
+  processed_titles: number;
+  processed_episodes: number;
+  errors: number;
+  finished: number;
+  meta?: string | null;
+}
+
+interface DiscoveredRow {
+  key: string;
+  type: TitleType;
+  slug: string;
+  url: string;
+  title: string;
+  year: number | null;
+  poster: string | null;
+  rating: number | null;
+  rating_raw: string | null;
+}
+
+interface TitleRow {
+  key: string;
+  data: string;
+}
+
+interface PendingEpisodeRow {
+  id: number;
+  title_key: string;
+  season: number;
+  number: number;
+  data: string;
+  url: string;
+}
+
+const UPDATABLE = new Set([
+  'phase', 'updated_at', 'max_movie_pages', 'max_series_pages', 'movie_page',
+  'series_page', 'discovered_movie', 'discovered_series', 'title_cursor',
+  'processed_titles', 'processed_episodes', 'errors', 'finished', 'meta',
+  'run_token',
+]);
+
+async function readJob(db: D1Database, jobId: string): Promise<JobRow | null> {
+  return await db.prepare('SELECT * FROM jobs WHERE id = ?').bind(jobId).first<JobRow>();
+}
+
+async function updateJob(
+  db: D1Database,
+  jobId: string,
+  patch: Partial<JobRow> & { meta?: string | null },
+): Promise<void> {
+  const entries = Object.entries(patch).filter(([key]) => UPDATABLE.has(key));
+  if (entries.length === 0) return;
+  const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+  const values = entries.map(([, value]) => value ?? null);
+  await db.prepare(`UPDATE jobs SET ${assignments} WHERE id = ?`).bind(...values, jobId).run();
+}
+
+function scheduleStep(
+  env: Env,
+  request: Request,
+  ctx: ExecutionContext,
+  jobId: string,
+  runToken: string,
+): void {
+  const url = new URL('/api/scrape/step', request.url);
+  ctx.waitUntil(
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Token': runToken,
+      },
+      body: JSON.stringify({ jobId }),
+    }).then((response) => {
+      if (!response.ok) console.error(`step ${jobId}: HTTP ${response.status}`);
+    }).catch((error) => {
+      console.error(`step ${jobId}:`, error);
+    }),
+  );
+}
+
+/** Crea un job manual y encadena el primer paso. */
+export async function startJob(
+  env: Env,
+  request: Request,
+  ctx: ExecutionContext,
+  mode: 'full' | 'lite',
+): Promise<{ jobId: string; runToken: string }> {
+  await ensureSchema(env.CATALOG_DB);
+  const jobId = `scrape-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
+  const runToken = crypto.randomUUID();
+  const now = new Date().toISOString();
+  await env.CATALOG_DB.prepare(
+    `INSERT INTO jobs (id, mode, phase, run_token, started_at, updated_at)
+     VALUES (?, ?, 'discover', ?, ?, ?)`,
+  ).bind(jobId, mode, runToken, now, now).run();
+  await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'running', activeJobId: jobId }));
+  scheduleStep(env, request, ctx, jobId, runToken);
+  return { jobId, runToken };
+}
+
+export async function cancelJob(env: Env, jobId: string): Promise<boolean> {
+  const job = await readJob(env.CATALOG_DB, jobId);
+  if (!job) return false;
+  await updateJob(env.CATALOG_DB, jobId, { phase: 'cancelled', finished: 1 });
+  await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'idle', activeJobId: null }));
+  return true;
+}
+
+export async function resumeJob(
+  env: Env,
+  request: Request,
+  ctx: ExecutionContext,
+  jobId: string,
+): Promise<boolean> {
+  const job = await readJob(env.CATALOG_DB, jobId);
+  if (!job || job.finished === 1) return false;
+  const phase = job.phase === 'error' || job.phase === 'cancelled' ? 'discover' : job.phase;
+  const nextToken = crypto.randomUUID();
+  await updateJob(env.CATALOG_DB, jobId, { phase, run_token: nextToken, errors: job.errors });
+  await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'running', activeJobId: jobId }));
+  scheduleStep(env, request, ctx, jobId, nextToken);
+  return true;
+}
+
+export async function getJobStatus(env: Env, jobId: string): Promise<JobRow | null> {
+  return await readJob(env.CATALOG_DB, jobId);
+}
+
+/** Ejecuta exactamente una unidad de trabajo y encadena la siguiente. */
+export async function runStep(
+  env: Env,
+  request: Request,
+  ctx: ExecutionContext,
+  jobId: string,
+  runToken: string,
+): Promise<void> {
+  const job = await readJob(env.CATALOG_DB, jobId);
+  if (!job || job.finished === 1 || job.run_token !== runToken) return;
+
+  try {
+    switch (job.phase) {
+      case 'discover':
+        await discoverStep(env, request, ctx, job);
+        break;
+      case 'enrichTitles':
+        await enrichTitlesStep(env, request, ctx, job);
+        break;
+      case 'enrichEpisodes':
+        await enrichEpisodesStep(env, request, ctx, job);
+        break;
+      case 'assemble':
+        await assembleStep(env, job);
+        break;
+      default:
+        break;
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await updateJob(env.CATALOG_DB, jobId, { phase: 'error', errors: job.errors + 1 });
+    await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'error', activeJobId: jobId }));
+    await env.CATALOG_CACHE.put(KV_KEYS.lastRun, JSON.stringify({
+      jobId, status: 'error', error: message, finishedAt: new Date().toISOString(),
+    }));
+    throw error;
+  }
+}
+
+function discoveredKey(type: TitleType, slug: string): string {
+  return `${type}:${slug}`;
+}
+
+function listingFromRow(row: DiscoveredRow): ListingItem {
+  return {
+    slug: row.slug,
+    type: row.type,
+    url: row.url,
+    title: row.title,
+    year: row.year,
+    poster: row.poster,
+    ratingValue: row.rating,
+    ratingRaw: row.rating_raw,
+    order: 0,
+  };
+}
+
+async function insertDiscovered(
+  db: D1Database,
+  items: ListingItem[],
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const statements = items.map((item) => db.prepare(
+    `INSERT OR IGNORE INTO discovered
+      (key, type, slug, url, title, year, poster, rating, rating_raw)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    discoveredKey(item.type, item.slug), item.type, item.slug, item.url, item.title,
+    item.year, item.poster, item.ratingValue, item.ratingRaw,
+  ));
+  await db.batch(statements);
+  return items.length;
+}
+
+async function discoverStep(
+  env: Env,
+  request: Request,
+  ctx: ExecutionContext,
+  job: JobRow,
+): Promise<void> {
+  // La primera invocación descubre el total de páginas de cada sección.
+  if (job.max_movie_pages === 0) {
+    const [movieHtml, seriesHtml] = await Promise.all([
+      fetchText(LIST_ENDPOINTS.movie),
+      fetchText(LIST_ENDPOINTS.series),
+    ]);
+    const movie = parseListPage(movieHtml, LIST_ENDPOINTS.movie);
+    const series = parseListPage(seriesHtml, LIST_ENDPOINTS.series);
+    const inserted = await insertDiscovered(env.CATALOG_DB, [...movie.items, ...series.items]);
+    await updateJob(env.CATALOG_DB, job.id, {
+      max_movie_pages: movie.maxPage,
+      max_series_pages: series.maxPage,
+      discovered_movie: movie.items.length,
+      discovered_series: series.items.length,
+      updated_at: new Date().toISOString(),
+    });
+    scheduleStep(env, request, ctx, job.id, job.run_token);
+    return;
+  }
+
+  let type: TitleType | null = null;
+  let start = 0;
+  let end = 0;
+  if (job.movie_page <= job.max_movie_pages) {
+    type = 'movie';
+    start = job.movie_page;
+    end = Math.min(job.max_movie_pages, start + LIST_BATCH - 1);
+  } else if (job.series_page <= job.max_series_pages) {
+    type = 'series';
+    start = job.series_page;
+    end = Math.min(job.max_series_pages, start + LIST_BATCH - 1);
+  }
+
+  if (!type) {
+    await updateJob(env.CATALOG_DB, job.id, {
+      phase: 'enrichTitles', updated_at: new Date().toISOString(),
+    });
+    scheduleStep(env, request, ctx, job.id, job.run_token);
+    return;
+  }
+
+  const pages = [];
+  for (let page = start; page <= end; page++) pages.push(page);
+  const results = await Promise.all(pages.map(async (page) => {
+    const url = `${LIST_ENDPOINTS[type]}?page=${page}`;
+    return parseListPage(await fetchText(url), url).items;
+  }));
+  const items = results.flat();
+  await insertDiscovered(env.CATALOG_DB, items);
+
+  const patch: Partial<JobRow> = { updated_at: new Date().toISOString() };
+  if (type === 'movie') patch.movie_page = end + 1;
+  else patch.series_page = end + 1;
+  if (type === 'movie') patch.discovered_movie = job.discovered_movie + items.length;
+  else patch.discovered_series = job.discovered_series + items.length;
+  await updateJob(env.CATALOG_DB, job.id, patch);
+  scheduleStep(env, request, ctx, job.id, job.run_token);
+}
+
+async function enrichTitlesStep(
+  env: Env,
+  request: Request,
+  ctx: ExecutionContext,
+  job: JobRow,
+): Promise<void> {
+  const rows = await env.CATALOG_DB.prepare(
+    `SELECT key, type, slug, url, title, year, poster, rating, rating_raw
+     FROM discovered WHERE key > ? ORDER BY key LIMIT ?`,
+  ).bind(job.title_cursor, TITLE_BATCH).all<DiscoveredRow>();
+
+  if (rows.results.length === 0) {
+    const nextPhase = job.mode === 'full' ? 'enrichEpisodes' : 'assemble';
+    await updateJob(env.CATALOG_DB, job.id, {
+      phase: nextPhase, updated_at: new Date().toISOString(),
+    });
+    scheduleStep(env, request, ctx, job.id, job.run_token);
+    return;
+  }
+
+  const scrapedAt = new Date().toISOString();
+  const statements = [];
+  let failures = 0;
+  for (const row of rows.results) {
+    try {
+      const detail = parseDetail(await fetchText(row.url), row.url);
+      const title: Title = makeTitle({ listing: listingFromRow(row), detail }, scrapedAt);
+      statements.push(env.CATALOG_DB.prepare(
+        `INSERT OR REPLACE INTO titles
+          (key, type, slug, title, title_norm, year, rating, poster, has_synopsis, server_count, data)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        discoveredKey(title.type, title.slug), title.type, title.slug, title.title,
+        normalizeSearch(title.title), title.year, title.rating.value, title.images.poster,
+        title.synopsis ? 1 : 0, title.servers.length, JSON.stringify(title),
+      ));
+
+      const key = discoveredKey(title.type, title.slug);
+      for (const season of title.seasons) {
+        for (const episode of season.episodes) {
+          statements.push(env.CATALOG_DB.prepare(
+            `INSERT OR IGNORE INTO episodes
+              (title_key, season, number, fetched, server_count, data)
+             VALUES (?, ?, ?, 0, 0, ?)`,
+          ).bind(key, episode.season, episode.number, JSON.stringify(episode)));
+        }
+      }
+    } catch (error) {
+      failures++;
+      console.error(`ficha ${row.url}:`, error);
+    }
+  }
+
+  if (statements.length) await env.CATALOG_DB.batch(statements);
+  const lastKey = rows.results[rows.results.length - 1]!.key;
+  await updateJob(env.CATALOG_DB, job.id, {
+    title_cursor: lastKey,
+    processed_titles: job.processed_titles + rows.results.length,
+    errors: job.errors + failures,
+    updated_at: new Date().toISOString(),
+  });
+  scheduleStep(env, request, ctx, job.id, job.run_token);
+}
+
+async function enrichEpisodesStep(
+  env: Env,
+  request: Request,
+  ctx: ExecutionContext,
+  job: JobRow,
+): Promise<void> {
+  const rows = await env.CATALOG_DB.prepare(
+    `SELECT e.id, e.title_key, e.season, e.number, e.data, t.url
+     FROM episodes e JOIN titles t ON t.key = e.title_key
+     WHERE e.fetched = 0 ORDER BY e.id LIMIT ?`,
+  ).bind(EPISODE_BATCH).all<PendingEpisodeRow>();
+
+  if (rows.results.length === 0) {
+    await updateJob(env.CATALOG_DB, job.id, {
+      phase: 'assemble', updated_at: new Date().toISOString(),
+    });
+    scheduleStep(env, request, ctx, job.id, job.run_token);
+    return;
+  }
+
+  const statements = [];
+  let errors = 0;
+  for (const row of rows.results) {
+    try {
+      const endpoint = `${row.url.replace(/\/$/, '')}/episodio/${row.season}/${row.number}`;
+      const payload = await fetchJson<unknown>(endpoint, { retries: 2 });
+      const extra = parseEpisodePayload(payload, row.url);
+      if (!extra) throw new Error('payload de episodio inválido');
+      const base = JSON.parse(row.data) as Episode;
+      const merged: Episode = {
+        ...base,
+        title: extra.title || base.title,
+        description: extra.description ?? base.description,
+        image: extra.image ?? base.image,
+        duration: extra.duration ?? base.duration,
+        premiere: extra.premiere || base.premiere,
+        servers: extra.servers.length ? extra.servers : base.servers,
+        url: extra.url || base.url,
+        hash: extra.hash || base.hash,
+      };
+      statements.push(env.CATALOG_DB.prepare(
+        'UPDATE episodes SET data = ?, fetched = 1, server_count = ? WHERE id = ?',
+      ).bind(JSON.stringify(merged), merged.servers.length, row.id));
+    } catch (error) {
+      errors++;
+      console.error(`episodio ${row.title_key} ${row.season}x${row.number}:`, error);
+      statements.push(env.CATALOG_DB.prepare(
+        'UPDATE episodes SET fetched = 1 WHERE id = ?',
+      ).bind(row.id));
+    }
+  }
+  await env.CATALOG_DB.batch(statements);
+  await updateJob(env.CATALOG_DB, job.id, {
+    processed_episodes: job.processed_episodes + rows.results.length,
+    errors: job.errors + errors,
+    updated_at: new Date().toISOString(),
+  });
+  scheduleStep(env, request, ctx, job.id, job.run_token);
+}
+
+interface TitleJsonRow { type: TitleType; slug: string; data: string }
+
+async function assembleStep(env: Env, job: JobRow): Promise<void> {
+  const rows = await env.CATALOG_DB.prepare(
+    'SELECT type, slug, data FROM titles ORDER BY type, slug',
+  ).all<TitleJsonRow>();
+  const titles = rows.results
+    .map((r) => { try { return JSON.parse(r.data) as Title; } catch { return null; } })
+    .filter((t): t is Title => t !== null);
+
+  const movies = titles.filter((t) => t.type === 'movie');
+  const series = titles.filter((t) => t.type === 'series');
+  const all = [...movies, ...series];
+  const now = new Date().toISOString();
+  const meta: CatalogMeta = {
+    schema: `pivote-catalog/${SCHEMA_VERSION}`,
+    source: SOURCE_ORIGIN,
+    generatedAt: job.started_at,
+    finishedAt: now,
+    durationMs: new Date(now).getTime() - new Date(job.started_at).getTime(),
+    mode: job.mode,
+    counts: {
+      movies: movies.length,
+      series: series.length,
+      total: all.length,
+      seasons: all.reduce((sum, t) => sum + t.seasons.length, 0),
+      episodes: all.reduce((sum, t) => sum + t.seasons.reduce((a, s) => a + s.episodes.length, 0), 0),
+      servers: all.reduce((sum, t) => sum + t.servers.length + t.seasons.reduce((a, s) => a + s.episodes.reduce((b, e) => b + e.servers.length, 0), 0), 0),
+    },
+    coverage: {
+      withSynopsis: all.filter((t) => Boolean(t.synopsis)).length,
+      withRating: all.filter((t) => t.rating && t.rating.value != null).length,
+      withPoster: all.filter((t) => Boolean(t.images && t.images.poster)).length,
+      withId: all.filter((t) => Number.isFinite(t.id)).length,
+      withEpisodes: series.filter((t) => t.episodesCount > 0).length,
+    },
+    errors: job.errors,
+  };
+
+  const catalog: Catalog = { meta, movies, series };
+  const artifacts = serializeArtifacts(catalog);
+  const encoder = new TextEncoder();
+  const files: ManifestFile[] = [];
+  for (const [key, value] of Object.entries(artifacts)) {
+    const digest = await crypto.subtle.digest('SHA-256', encoder.encode(value));
+    files.push({
+      key,
+      bytes: encoder.encode(value).length,
+      sha256: [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join(''),
+    });
+    await env.CATALOG_CACHE.put(key, value);
+  }
+
+  // Ficha individual por título (KV key: title:<type>:<slug>).
+  for (const title of all) {
+    await env.CATALOG_CACHE.put('title:' + title.type + ':' + title.slug, JSON.stringify(title));
+  }
+
+  const manifest: CatalogManifest = {
+    schema: meta.schema,
+    generatedAt: meta.finishedAt ?? meta.generatedAt,
+    source: meta.source,
+    files,
+  };
+  await env.CATALOG_CACHE.put(KV_KEYS.manifest, JSON.stringify(manifest));
+
+  await env.CATALOG_CACHE.put(KV_KEYS.meta, JSON.stringify(meta));
+  await env.CATALOG_CACHE.put(KV_KEYS.lastRun, JSON.stringify({
+    jobId: job.id,
+    status: 'complete',
+    mode: job.mode,
+    meta,
+    finishedAt: meta.finishedAt,
+  }));
+  await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'idle', activeJobId: null }));
+  await updateJob(env.CATALOG_DB, job.id, {
+    phase: 'done', finished: 1, meta: JSON.stringify(meta), updated_at: new Date().toISOString(),
+  });
+}

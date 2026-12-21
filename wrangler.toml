@@ -1,35 +1,24 @@
-# Pivote · Catálogo Pelisplushd
+# Pivote · Catálogo Pelisplushd (plan gratuito)
 # El scrape NUNCA corre por cron: solo tras POST /api/scrape con ADMIN_TOKEN.
 
 name = "catalogo"
 main = "src/index.ts"
 compatibility_date = "2026-12-21"
 
-# Un scrape completo hace decenas de miles de subpeticiones.
-# Ajusta los límites a tu plan (Workers Paid recomendado).
-[limits]
-cpu_ms = 300000          # 5 min de CPU activa por invocación
-subrequests = 10000000   # 10 M subpeticiones por instancia
+# D1 gratuito: almacena el trabajo del scrape por lotes.
+[[d1_databases]]
+binding = "CATALOG_DB"
+database_name = "pivote-catalog"
+database_id = "74d31719-f7de-447e-aa82-9393e0abbdbf"
 
-[[r2_buckets]]
-binding = "CATALOG_BUCKET"
-bucket_name = "pivote-catalog"
-
+# KV gratuito: estado, meta, índice y últimos resultados.
 [[kv_namespaces]]
 binding = "CATALOG_CACHE"
 id = "bf8268a71a6547b8a49af261883593ce"
 
-[[workflows]]
-name = "pivote-catalog-scrape"
-binding = "SCRAPE_WORKFLOW"
-class_name = "CatalogScrapeWorkflow"
-
-[workflows.limits]
-steps = 25000
-
 [vars]
 ALLOWED_ORIGIN = ""
 
-# NO incluir [triggers] cron: el scrape es 100% bajo demanda.
+# Sin R2, sin Workflows y sin [triggers] cron: todo corre bajo demanda.
 # Secreto obligatorio:
 #   npx wrangler secret put ADMIN_TOKEN
