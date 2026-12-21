@@ -1,0 +1,10 @@
+const fs = require('fs');
+const h = fs.readFileSync('research/series_dexter.html', 'utf8');
+console.log('season tabs:', [...h.matchAll(/href="#temporada-(\d+)"[^>]*>([^<]*)</g)].map(m => m[1] + ':' + m[2].trim()).join(', '));
+const links = [...h.matchAll(/class="[^"]*episode-link[^"]*"[^>]*data-season="(\d+)"[^>]*data-episode="(\d+)"[^>]*>([\s\S]*?)<\/a>/g)];
+console.log('episode links:', links.length);
+console.log(links.slice(0, 5).map(m => m[1]+'x'+m[2]+' '+m[3].replace(/\s+/g,' ').trim()).join('\n'));
+console.log('rating:', (h.match(/fiche-stat-rating[\s\S]{0,180}/) || [''])[0].replace(/\s+/g,' '));
+const ld = h.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+const g = JSON.parse(ld[1])['@graph'].find(x => x['@type'] === 'TVSeries');
+console.log('jsonld seasons:', g.numberOfSeasons, 'eps:', g.numberOfEpisodes);

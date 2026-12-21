@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+    <sitemap>
+        <loc>https://pelisplus.zip/sitemap/general</loc>
+        <lastmod>2026-12-19T18:24:22.848Z</lastmod>
+    </sitemap>
+    <sitemap>
+        <loc>https://pelisplus.zip/sitemap/movies</loc>
+        <lastmod>2026-12-19T18:24:22.848Z</lastmod>
+    </sitemap>
+    <sitemap>
+        <loc>https://pelisplus.zip/sitemap/series</loc>
+        <lastmod>2026-12-19T18:24:22.848Z</lastmod>
+    </sitemap>
+    <sitemap>
+        <loc>https://pelisplus.zip/sitemap/animes</loc>
+        <lastmod>2026-12-19T18:24:22.848Z</lastmod>
+    </sitemap>
+</sitemapindex>

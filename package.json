@@ -1,0 +1,24 @@
+{
+  "name": "pivote-pelisplushd-catalog",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Extractor profesional y API de catálogo de Pelisplushd para Cloudflare Workers",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test",
+    "smoke": "node scripts/smoke.mjs",
+    "scrape": "node scripts/scrape.mjs",
+    "validate": "node scripts/validate.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.176.0"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}

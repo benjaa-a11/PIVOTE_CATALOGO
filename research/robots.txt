@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://serieskao.top/sitemap.xml
