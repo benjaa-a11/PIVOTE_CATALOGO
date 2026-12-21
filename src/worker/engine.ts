@@ -11,6 +11,7 @@ import { fetchJson, fetchText, mapLimit } from '../core/http.ts';
 import { makeTitle, serializeArtifacts, sortTitles } from '../core/normalize.ts';
 import { parseDetail, parseEpisodePayload, parseListPage } from '../core/parse.ts';
 import type { ListingItem } from '../core/parse.ts';
+import { resolveServers } from '../core/servers.ts';
 import type {
   Catalog, CatalogManifest, CatalogMeta, Episode, ManifestFile, Title, TitleType,
 } from '../core/types.ts';
@@ -21,10 +22,10 @@ import { ensureSchema } from './schema.ts';
 /** Lotes seguros para límites de Cloudflare Workers Free (50 subrequests por invocación). */
 const LIST_BATCH = 6;
 const TITLE_BATCH = 6;
-const EPISODE_BATCH = 15;
+const EPISODE_BATCH = 10;
 const LIST_CONCURRENCY = 4;
 const TITLE_CONCURRENCY = 4;
-const EPISODE_CONCURRENCY = 5;
+const EPISODE_CONCURRENCY = 4;
 const KV_CONCURRENCY = 6;
 const D1_BATCH_CHUNK = 50;
 
@@ -427,6 +428,11 @@ async function enrichTitlesStep(env: Env, job: JobRow): Promise<void> {
   const fetchedTitles = await mapLimit(rows.results, TITLE_CONCURRENCY, async (row) => {
     try {
       const detail = parseDetail(await fetchText(row.url), row.url);
+      if (detail.servers.length > 0) {
+        const resolved = await resolveServers(detail.servers, { referer: row.url });
+        detail.servers = resolved.servers;
+        if (resolved.imdbId && !detail.imdbId) detail.imdbId = resolved.imdbId;
+      }
       return makeTitle({ listing: listingFromRow(row), detail }, scrapedAt);
     } catch (error) {
       failures++;
@@ -492,6 +498,9 @@ async function enrichEpisodesStep(env: Env, job: JobRow): Promise<void> {
       const payload = await fetchJson<unknown>(endpoint, { retries: 2 });
       const extra = parseEpisodePayload(payload, row.url);
       if (!extra) throw new Error('payload de episodio inválido');
+      const resolved = extra.servers.length > 0
+        ? await resolveServers(extra.servers, { referer: row.url })
+        : { servers: [], imdbId: extra.imdbId ?? null };
       const base = JSON.parse(row.data) as Episode;
       const merged: Episode = {
         ...base,
@@ -500,7 +509,8 @@ async function enrichEpisodesStep(env: Env, job: JobRow): Promise<void> {
         image: extra.image ?? base.image,
         duration: extra.duration ?? base.duration,
         premiere: extra.premiere || base.premiere,
-        servers: extra.servers.length ? extra.servers : base.servers,
+        imdbId: resolved.imdbId ?? extra.imdbId ?? base.imdbId ?? null,
+        servers: resolved.servers,
         url: extra.url || base.url,
         hash: extra.hash || base.hash,
       };
@@ -611,6 +621,10 @@ async function assembleStep(env: Env, job: JobRow): Promise<void> {
               enrichedByKey.get(`${tKey}:${ep.season}x${ep.number}`) ?? ep,
             ),
           }));
+          if (!title.imdbId) {
+            const epImdb = title.seasons.flatMap((s) => s.episodes).map((e) => e.imdbId).find(Boolean);
+            if (epImdb) title.imdbId = epImdb;
+          }
           title.seasonsCount = title.seasons.length;
           title.episodesCount = title.seasons.reduce((acc, s) => acc + s.episodes.length, 0);
           updatedSeriesStatements.push(

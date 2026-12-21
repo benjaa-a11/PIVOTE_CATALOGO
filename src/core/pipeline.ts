@@ -15,6 +15,7 @@ import {
 } from './parse.ts';
 import type { DetailData, EpisodePayload } from './parse.ts';
 import { buildCatalog, serializeArtifacts, type CatalogEntry } from './normalize.ts';
+import { resolveServers } from './servers.ts';
 import type { CatalogManifest, CatalogMeta, TitleType } from './types.ts';
 
 export interface PipelineStore {
@@ -208,6 +209,11 @@ export async function enrichBatch(
       const html = await fetchText(listing.url);
       const detail: DetailData = parseDetail(html, listing.url);
       if (!detail.title || !detail.slug) throw new Error('ficha sin título/slug');
+      if (detail.servers.length > 0) {
+        const resolved = await resolveServers(detail.servers, { referer: listing.url });
+        detail.servers = resolved.servers;
+        if (resolved.imdbId && !detail.imdbId) detail.imdbId = resolved.imdbId;
+      }
 
       let episodes: Map<string, EpisodePayload> | undefined;
       if (state.mode === 'full' && detail.type === 'series' && detail.seasons.length > 0) {
@@ -221,7 +227,14 @@ export async function enrichBatch(
           try {
             const payload = await fetchJson<unknown>(endpoint, { retries: 2 });
             const parsed = parseEpisodePayload(payload, listing.url);
-            if (parsed) episodes!.set(`${season}x${number}`, parsed);
+            if (parsed) {
+              if (parsed.servers.length > 0) {
+                const resolvedEp = await resolveServers(parsed.servers, { referer: listing.url });
+                parsed.servers = resolvedEp.servers;
+                if (resolvedEp.imdbId && !parsed.imdbId) parsed.imdbId = resolvedEp.imdbId;
+              }
+              episodes!.set(`${season}x${number}`, parsed);
+            }
           } catch (error) {
             errors++;
             console.error(`episodio ${endpoint}:`, error);

@@ -184,6 +184,12 @@ export function createMemoryStorage(): MemoryStorage {
         } else if (/^SELECT data FROM titles WHERE key = \?/i.test(normalized)) {
           const found = titles.get(String(bound[0]));
           row = found ? { data: found.data } : null;
+        } else if (/^SELECT id, data, fetched FROM episodes WHERE title_key = \? AND season = \? AND number = \?/i.test(normalized)) {
+          const [tk, s, n] = bound;
+          const found = [...episodes.values()].find(
+            (ep) => ep.title_key === String(tk) && ep.season === Number(s) && ep.number === Number(n),
+          );
+          row = found ? { id: found.id, data: found.data, fetched: found.fetched } : null;
         } else if (/COUNT\(\*\) AS count, SUM\(server_count\) AS servers FROM episodes/i.test(normalized)) {
           let servers = 0;
           for (const ep of episodes.values()) servers += ep.server_count || 0;
@@ -211,6 +217,19 @@ export function createMemoryStorage(): MemoryStorage {
             .sort((a, b) => a.id - b.id)
             .map((ep) => ({
               title_key: ep.title_key,
+              season: ep.season,
+              number: ep.number,
+              data: ep.data,
+            }));
+          return makeResult(results as unknown as T[]);
+        }
+
+        if (/^SELECT season, number, data FROM episodes WHERE title_key = \? AND fetched = 1/i.test(normalized)) {
+          const tk = String(bound[0] ?? '');
+          const results = [...episodes.values()]
+            .filter((ep) => ep.title_key === tk && ep.fetched === 1)
+            .sort((a, b) => a.season - b.season || a.number - b.number)
+            .map((ep) => ({
               season: ep.season,
               number: ep.number,
               data: ep.data,
@@ -410,6 +429,45 @@ export function createMemoryStorage(): MemoryStorage {
             ep.data = String(data);
             ep.fetched = 1;
             ep.server_count = Number(server_count ?? 0);
+          }
+          return makeResult([]);
+        }
+
+        if (/^INSERT INTO episodes \(title_key, season, number, fetched, server_count, data\) VALUES \(\?, \?, \?, 1, \?, \?\) ON CONFLICT/i.test(normalized)) {
+          const [title_key, season, number, server_count, data] = bound;
+          const tk = String(title_key);
+          const s = Number(season);
+          const n = Number(number);
+          const existing = [...episodes.values()].find(
+            (ep) => ep.title_key === tk && ep.season === s && ep.number === n,
+          );
+          if (existing) {
+            existing.fetched = 1;
+            existing.server_count = Number(server_count ?? 0);
+            existing.data = String(data);
+          } else {
+            const uniq = `${tk}:${s}:${n}`;
+            episodeKeys.add(uniq);
+            const id = nextEpisodeId++;
+            episodes.set(id, {
+              id,
+              title_key: tk,
+              season: s,
+              number: n,
+              fetched: 1,
+              server_count: Number(server_count ?? 0),
+              data: String(data),
+            });
+          }
+          return makeResult([]);
+        }
+
+        if (/^UPDATE titles SET data = \?, server_count = \? WHERE key = \?/i.test(normalized)) {
+          const [data, server_count, key] = bound;
+          const found = titles.get(String(key));
+          if (found) {
+            found.data = String(data);
+            found.server_count = Number(server_count ?? 0);
           }
           return makeResult([]);
         }

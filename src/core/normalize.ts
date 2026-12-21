@@ -57,6 +57,7 @@ export function makeTitle(entry: CatalogEntry, scrapedAt: string): Title {
         image: extra.image ?? ep.image,
         duration: extra.duration ?? ep.duration,
         premiere: extra.premiere || ep.premiere,
+        imdbId: extra.imdbId ?? ep.imdbId ?? null,
         servers: extra.servers.length ? extra.servers : ep.servers,
         url: extra.url || ep.url,
         hash: extra.hash || ep.hash,
@@ -68,6 +69,9 @@ export function makeTitle(entry: CatalogEntry, scrapedAt: string): Title {
   const episodeCount = seasons.reduce((sum, s) => sum + s.episodes.length, 0);
   const poster = detail.images.poster ?? listing?.poster ?? null;
   const hero = detail.images.hero ?? poster;
+  const inheritedImdbId = detail.imdbId
+    ?? seasons.flatMap((s) => s.episodes).map((e) => e.imdbId).find(Boolean)
+    ?? null;
 
   return {
     id: numericId(detail),
@@ -75,6 +79,7 @@ export function makeTitle(entry: CatalogEntry, scrapedAt: string): Title {
     type: detail.type,
     title: detail.title || listing?.title || detail.slug,
     originalTitle: detail.originalTitle,
+    ...(inheritedImdbId ? { imdbId: inheritedImdbId } : {}),
     year: detail.year ?? listing?.year ?? null,
     releaseDate: detail.releaseDate,
     duration: detail.duration ?? null,

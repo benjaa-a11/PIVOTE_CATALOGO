@@ -57,7 +57,11 @@ export const ADMIN_SCRIPT = `
     },
     detail: {
       data: null,
-      tab: 'structured'
+      tab: 'structured',
+      langFilter: '',
+      kindFilter: '',
+      openEpisodes: {},
+      loadingEpisodes: {}
     },
     lastApiJson: '',
     drivingJobId: null
@@ -776,6 +780,10 @@ export const ADMIN_SCRIPT = `
     el('modalMeta').textContent = '';
     el('modalBody').innerHTML = '<div class="notice">Consultando /api/title/' + esc(type) + '/' + esc(slug) + '…</div>';
     state.detail.tab = 'structured';
+    state.detail.langFilter = '';
+    state.detail.kindFilter = '';
+    state.detail.openEpisodes = {};
+    state.detail.loadingEpisodes = {};
     el('tabStructuredBtn').setAttribute('aria-pressed', 'true');
     el('tabJsonBtn').setAttribute('aria-pressed', 'false');
 
@@ -796,6 +804,109 @@ export const ADMIN_SCRIPT = `
       });
   }
 
+  function isWrapperUrl(u) {
+    return typeof u === 'string' && /(?:^|\\.)(?:embed69|xupalace)\\.[a-z]{2,}/i.test(u);
+  }
+
+  function renderServersTable(servers, langFilter, kindFilter) {
+    var list = (Array.isArray(servers) ? servers : []).filter(function(s) {
+      if (langFilter && String(s.language || '').toUpperCase() !== langFilter) return false;
+      if (kindFilter && (s.kind || 'stream') !== kindFilter) return false;
+      return true;
+    });
+    if (!list.length) {
+      return '<div class="notice">No hay servidores reales para este filtro.</div>';
+    }
+    return '<div class="table-wrap"><table><thead><tr><th>Servidor</th><th>Idioma</th><th>Tipo</th><th>URL directa</th><th class="col-actions">Acción</th></tr></thead><tbody>' +
+      list.map(function(s) {
+        var isDl = s.kind === 'download';
+        var langCode = s.language ? String(s.language).toUpperCase() : '—';
+        var langTitle = s.languageLabel || langCode;
+        var hostText = s.host || '';
+        return '<tr>' +
+          '<td><strong>' + esc(s.name || 'Servidor') + '</strong>' + (hostText ? '<span class="srv-host">' + esc(hostText) + '</span>' : '') + '</td>' +
+          '<td><span class="srv-lang" title="' + esc(langTitle) + '">' + esc(langCode) + '</span></td>' +
+          '<td><span class="' + (isDl ? 'srv-kind-download' : 'srv-kind-stream') + '">' + (isDl ? 'Descarga' : 'Stream') + '</span></td>' +
+          '<td class="srv-url-cell"><a href="' + esc(s.url) + '" target="_blank" rel="noopener">' + esc(s.url) + '</a></td>' +
+          '<td class="col-actions"><button type="button" class="btn btn-sm" data-copy-url="' + esc(s.url) + '">Copiar</button></td>' +
+        '</tr>';
+      }).join('') +
+      '</tbody></table></div>';
+  }
+
+  function loadEpisodeServers(seasonNum, epNum, forceRefresh) {
+    var t = state.detail.data;
+    if (!t || t.type !== 'series') return;
+    var key = seasonNum + 'x' + epNum;
+    state.detail.openEpisodes[key] = true;
+    state.detail.loadingEpisodes[key] = true;
+    renderTitleDetail();
+
+    var qs = forceRefresh ? '?refresh=1' : '';
+    api('/api/episode/' + encodeURIComponent(t.slug) + '/' + encodeURIComponent(seasonNum) + '/' + encodeURIComponent(epNum) + qs, { method: 'GET' })
+      .then(function(r) {
+        return r.json().then(function(j) {
+          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+          return j;
+        });
+      })
+      .then(function(epData) {
+        if (state.detail.data && state.detail.data.slug === t.slug) {
+          var seasons = state.detail.data.seasons || [];
+          for (var i = 0; i < seasons.length; i++) {
+            if (seasons[i].number === seasonNum) {
+              var eps = seasons[i].episodes || [];
+              for (var j = 0; j < eps.length; j++) {
+                if (eps[j].number === epNum) {
+                  eps[j].servers = Array.isArray(epData.servers) ? epData.servers : [];
+                  if (epData.title) eps[j].title = epData.title;
+                  if (epData.duration) eps[j].duration = epData.duration;
+                  if (epData.imdbId) {
+                    eps[j].imdbId = epData.imdbId;
+                    if (!state.detail.data.imdbId) state.detail.data.imdbId = epData.imdbId;
+                  }
+                }
+              }
+            }
+          }
+        }
+      })
+      .catch(function(err) {
+        state.detail.loadingEpisodes[key] = 'error:' + err.message;
+      })
+      .finally(function() {
+        if (state.detail.loadingEpisodes[key] === true) {
+          delete state.detail.loadingEpisodes[key];
+        }
+        renderTitleDetail();
+      });
+  }
+
+  function refreshMovieServers(forceRefresh) {
+    var t = state.detail.data;
+    if (!t || t.type !== 'movie') return;
+    var btn = el('resolveMovieServersBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Resolviendo…'; }
+    var qs = forceRefresh ? '?refresh=1' : '';
+    api('/api/title/movie/' + encodeURIComponent(t.slug) + '/servers' + qs, { method: 'GET' })
+      .then(function(r) {
+        return r.json().then(function(j) {
+          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+          return j;
+        });
+      })
+      .then(function(res) {
+        if (state.detail.data && state.detail.data.slug === t.slug) {
+          state.detail.data.servers = Array.isArray(res.servers) ? res.servers : [];
+          if (res.imdbId) state.detail.data.imdbId = res.imdbId;
+          renderTitleDetail();
+        }
+      })
+      .catch(function() {
+        if (btn) { btn.disabled = false; btn.textContent = 'Resolver en vivo'; }
+      });
+  }
+
   function renderTitleDetail() {
     var t = state.detail.data;
     if (!t) return;
@@ -806,6 +917,7 @@ export const ADMIN_SCRIPT = `
       t.rating && t.rating.value != null ? ('IMDb ' + t.rating.value + '/10') : 'Sin rating',
       'ID ' + t.id
     ];
+    if (t.imdbId) parts.push(t.imdbId);
     el('modalMeta').innerHTML = parts.map(function(p) { return '<span>' + esc(p) + '</span>'; }).join('<span aria-hidden="true">·</span>');
 
     if (state.detail.tab === 'json') {
@@ -829,27 +941,81 @@ export const ADMIN_SCRIPT = `
     var countries = (t.countries || []).map(function(c) { return c.name; }).join(', ') || '—';
 
     var serversHtml = '';
-    if (Array.isArray(t.servers) && t.servers.length > 0) {
-      serversHtml = '<div><h3 class="panel-title" style="margin-bottom:8px">Servidores (' + t.servers.length + ')</h3>' +
-        '<div class="table-wrap"><table><thead><tr><th>Servidor</th><th>URL</th></tr></thead><tbody>' +
-        t.servers.map(function(s) {
-          return '<tr><td>' + esc(s.name) + '</td><td class="mono" style="font-size:12px;word-break:break-all"><a href="' + esc(s.url) + '" target="_blank" rel="noopener">' + esc(s.url) + '</a></td></tr>';
-        }).join('') +
-        '</tbody></table></div></div>';
+    if (t.type === 'movie') {
+      var movieServers = Array.isArray(t.servers) ? t.servers : [];
+      var langs = [];
+      for (var li = 0; li < movieServers.length; li++) {
+        var code = movieServers[li].language ? String(movieServers[li].language).toUpperCase() : '';
+        if (code && langs.indexOf(code) === -1) langs.push(code);
+      }
+      var hasUnresolved = movieServers.length === 0 || movieServers.some(function(s) { return isWrapperUrl(s.url); });
+      var langControls = langs.length > 1
+        ? '<div class="segmented" role="group" aria-label="Filtrar idioma">' +
+            '<button type="button" class="seg-btn" data-srv-lang="" aria-pressed="' + (state.detail.langFilter === '' ? 'true' : 'false') + '">Todos</button>' +
+            langs.map(function(l) {
+              return '<button type="button" class="seg-btn" data-srv-lang="' + esc(l) + '" aria-pressed="' + (state.detail.langFilter === l ? 'true' : 'false') + '">' + esc(l) + '</button>';
+            }).join('') +
+          '</div>'
+        : '';
+      var kindControls = movieServers.some(function(s) { return s.kind === 'download'; })
+        ? '<div class="segmented" role="group" aria-label="Filtrar tipo">' +
+            '<button type="button" class="seg-btn" data-srv-kind="" aria-pressed="' + (state.detail.kindFilter === '' ? 'true' : 'false') + '">Todos</button>' +
+            '<button type="button" class="seg-btn" data-srv-kind="stream" aria-pressed="' + (state.detail.kindFilter === 'stream' ? 'true' : 'false') + '">Stream</button>' +
+            '<button type="button" class="seg-btn" data-srv-kind="download" aria-pressed="' + (state.detail.kindFilter === 'download' ? 'true' : 'false') + '">Descarga</button>' +
+          '</div>'
+        : '';
+
+      serversHtml = '<div>' +
+        '<div class="srv-toolbar">' +
+          '<h3 class="panel-title">Servidores reales (' + movieServers.length + ')</h3>' +
+          '<div class="row">' +
+            langControls +
+            kindControls +
+            '<button type="button" class="btn btn-sm" id="resolveMovieServersBtn" data-resolve-movie="' + (hasUnresolved ? '0' : '1') + '">' + (hasUnresolved ? 'Resolver servidores' : 'Actualizar') + '</button>' +
+          '</div>' +
+        '</div>' +
+        renderServersTable(movieServers, state.detail.langFilter, state.detail.kindFilter) +
+      '</div>';
     }
 
     var seasonsHtml = '';
     if (Array.isArray(t.seasons) && t.seasons.length > 0) {
-      seasonsHtml = '<div><h3 class="panel-title" style="margin-bottom:8px">Temporadas (' + t.seasons.length + ' · ' + fmtNum(t.episodesCount) + ' episodios)</h3>' +
+      seasonsHtml = '<div><h3 class="panel-title" style="margin-bottom:8px">Temporadas y servidores por episodio (' + t.seasons.length + ' · ' + fmtNum(t.episodesCount) + ' episodios)</h3>' +
         '<div style="display:flex;flex-direction:column;gap:8px">' +
         t.seasons.map(function(s, idx) {
           return '<details class="season-block"' + (idx === 0 ? ' open' : '') + '>' +
             '<summary>Temporada ' + esc(s.number) + ' · ' + s.episodes.length + ' episodios</summary>' +
             '<div class="ep-list">' +
             s.episodes.map(function(ep) {
-              var srvCount = Array.isArray(ep.servers) ? ep.servers.length : 0;
-              return '<div class="ep-row"><span><span class="mono">E' + String(ep.number).padStart(2, '0') + '</span> ' + esc(ep.title || ('Episodio ' + ep.number)) + '</span>' +
-                '<span class="mono" style="color:var(--ink-muted)">' + (srvCount ? (srvCount + ' srv') : 'sin srv') + (ep.duration ? (' · ' + ep.duration + 'm') : '') + '</span></div>';
+              var epKey = ep.season + 'x' + ep.number;
+              var epServers = Array.isArray(ep.servers) ? ep.servers : [];
+              var srvCount = epServers.length;
+              var needsResolve = srvCount === 0 || epServers.some(function(sv) { return isWrapperUrl(sv.url); });
+              var isOpen = Boolean(state.detail.openEpisodes[epKey]);
+              var loadState = state.detail.loadingEpisodes[epKey];
+              var btnLabel = loadState === true
+                ? 'Cargando…'
+                : (isOpen ? 'Ocultar' : (needsResolve ? 'Cargar servidores' : ('Ver servidores (' + srvCount + ')')));
+              var panelHtml = '';
+              if (isOpen) {
+                if (loadState === true) {
+                  panelHtml = '<div class="ep-servers-box"><div class="notice">Descifrando servidores reales del episodio S' + ep.season + 'E' + ep.number + '…</div></div>';
+                } else if (typeof loadState === 'string' && loadState.indexOf('error:') === 0) {
+                  panelHtml = '<div class="ep-servers-box"><div class="notice notice-error">' + esc(loadState.slice(6)) + '</div></div>';
+                } else {
+                  panelHtml = '<div class="ep-servers-box">' + renderServersTable(epServers, '', '') + '</div>';
+                }
+              }
+              return '<div class="ep-item">' +
+                '<div class="ep-row">' +
+                  '<span><span class="mono">E' + String(ep.number).padStart(2, '0') + '</span> ' + esc(ep.title || ('Episodio ' + ep.number)) + '</span>' +
+                  '<span class="ep-meta">' +
+                    '<span class="mono" style="color:var(--ink-muted)">' + (srvCount ? (srvCount + ' srv') : 'bajo demanda') + (ep.duration ? (' · ' + ep.duration + 'm') : '') + '</span>' +
+                    '<button type="button" class="btn btn-sm" data-ep-season="' + esc(ep.season) + '" data-ep-num="' + esc(ep.number) + '" data-ep-needs="' + (needsResolve ? '1' : '0') + '"' + (loadState === true ? ' disabled' : '') + '>' + esc(btnLabel) + '</button>' +
+                  '</span>' +
+                '</div>' +
+                panelHtml +
+              '</div>';
             }).join('') +
             '</div></details>';
         }).join('') +
@@ -863,6 +1029,8 @@ export const ADMIN_SCRIPT = `
           '<p style="margin:0 0 12px;color:var(--ink-secondary)">' + esc(t.synopsis || 'Sin sinopsis disponible.') + '</p>' +
           '<div class="meta-line">' +
             '<a href="' + esc(t.url) + '" target="_blank" rel="noopener">Abrir ficha origen</a>' +
+            '<span aria-hidden="true">·</span>' +
+            '<a href="/api/title/' + encodeURIComponent(t.type) + '/' + encodeURIComponent(t.slug) + '/servers" target="_blank" rel="noopener">JSON servidores</a>' +
             (t.views != null ? '<span aria-hidden="true">·</span><span class="tabular">' + fmtNum(t.views) + ' vistas</span>' : '') +
             '<span aria-hidden="true">·</span><span class="mono">checksum ' + esc(t.checksum) + '</span>' +
           '</div>' +
@@ -877,6 +1045,51 @@ export const ADMIN_SCRIPT = `
       serversHtml +
       seasonsHtml;
   }
+
+  el('modalBody').addEventListener('click', function(e) {
+    var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!btn) return;
+
+    var copyUrl = btn.getAttribute('data-copy-url');
+    if (copyUrl) {
+      copyText(copyUrl, btn);
+      return;
+    }
+
+    if (btn.hasAttribute('data-srv-lang')) {
+      state.detail.langFilter = btn.getAttribute('data-srv-lang') || '';
+      renderTitleDetail();
+      return;
+    }
+
+    if (btn.hasAttribute('data-srv-kind')) {
+      state.detail.kindFilter = btn.getAttribute('data-srv-kind') || '';
+      renderTitleDetail();
+      return;
+    }
+
+    if (btn.hasAttribute('data-resolve-movie')) {
+      refreshMovieServers(btn.getAttribute('data-resolve-movie') === '1');
+      return;
+    }
+
+    if (btn.hasAttribute('data-ep-season')) {
+      var s = Number(btn.getAttribute('data-ep-season'));
+      var n = Number(btn.getAttribute('data-ep-num'));
+      var needs = btn.getAttribute('data-ep-needs') === '1';
+      var key = s + 'x' + n;
+      if (state.detail.openEpisodes[key]) {
+        delete state.detail.openEpisodes[key];
+        delete state.detail.loadingEpisodes[key];
+        renderTitleDetail();
+      } else if (needs) {
+        loadEpisodeServers(s, n, false);
+      } else {
+        state.detail.openEpisodes[key] = true;
+        renderTitleDetail();
+      }
+    }
+  });
 
   el('tabStructuredBtn').addEventListener('click', function() {
     state.detail.tab = 'structured';

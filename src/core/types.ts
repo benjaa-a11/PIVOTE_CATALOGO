@@ -32,11 +32,23 @@ export interface Rating {
   source: 'imdb' | 'site';
 }
 
+export type ServerKind = 'stream' | 'download';
+
 export interface StreamServer {
   name: string;
   url: string;
   /** Orden declarado por la fuente. */
   order: number | null;
+  /** Código de idioma normalizado (LAT, ESP, SUB, VOSE, JAP, KOR). */
+  language?: string | null;
+  /** Etiqueta legible del idioma (Latino, Castellano, Subtitulado...). */
+  languageLabel?: string | null;
+  /** Tipo de servidor: reproducción embebida o descarga directa. */
+  kind?: ServerKind;
+  /** Dominio limpio del servidor final (p. ej. voe.sx, hglink.to). */
+  host?: string | null;
+  /** Identificador normalizado del proveedor (p. ej. vidhide, voe, streamwish). */
+  provider?: string | null;
 }
 
 export interface Episode {
@@ -51,6 +63,7 @@ export interface Episode {
   premiere: boolean;
   url: string;
   hash: string;
+  imdbId?: string | null;
   servers: StreamServer[];
 }
 
@@ -66,6 +79,7 @@ export interface Title {
   type: TitleType;
   title: string;
   originalTitle: string | null;
+  imdbId?: string | null;
   year: number | null;
   /** Fecha ISO completa cuando la fuente la expone (JSON-LD). */
   releaseDate: string | null;
@@ -89,7 +103,7 @@ export interface Title {
     youtubeId: string | null;
     embedUrl: string | null;
   };
-  /** Servidores del título (las películas los publican en la ficha). */
+  /** Servidores reales resueltos del título (nunca wrappers embed69). */
   servers: StreamServer[];
   /** Temporadas y episodios. Arrays vacíos en películas. */
   seasons: Season[];

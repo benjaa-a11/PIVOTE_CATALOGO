@@ -12,6 +12,7 @@ import { findMainEntity, firstString, isObject, strings } from './jsonld.ts';
 import type {
   Episode, ImageSet, NamedRef, Rating, Season, StreamServer, TitleType,
 } from './types.ts';
+import { extractImdbIdFromUrl } from './servers.ts';
 
 export interface ListingItem {
   slug: string;
@@ -38,6 +39,7 @@ export interface DetailData {
   type: TitleType;
   title: string;
   originalTitle: string | null;
+  imdbId?: string | null;
   year: number | null;
   releaseDate: string | null;
   /** Minutos. Null cuando el sitio no lo publica (caso habitual en películas). */
@@ -428,6 +430,9 @@ export function parseDetail(html: string, canonicalUrl: string): DetailData {
   const ldEpisodes = typeof entity?.numberOfEpisodes === 'number' ? entity.numberOfEpisodes : null;
   const episodeCount = seasons.reduce((sum, s) => sum + s.episodes.length, 0);
 
+  const servers = parseServers(html);
+  const imdbId = servers.map((s) => extractImdbIdFromUrl(s.url)).find(Boolean) ?? null;
+
   return {
     id,
     slug,
@@ -435,6 +440,7 @@ export function parseDetail(html: string, canonicalUrl: string): DetailData {
     type,
     title: h1Text || firstString(entity?.name) || slug,
     originalTitle,
+    imdbId,
     year,
     releaseDate,
     duration: parseIsoDuration(entity?.duration) ?? null,
@@ -450,7 +456,7 @@ export function parseDetail(html: string, canonicalUrl: string): DetailData {
     productionCompanies: dedupeRefs(meta.productionCompanies),
     language: firstString(entity?.inLanguage) ?? 'es',
     trailer: { youtubeId, embedUrl: trailerEmbed },
-    servers: parseServers(html),
+    servers,
     seasons,
     seasonsCount: ldSeasons ?? seasons.length,
     episodesCount: ldEpisodes ?? episodeCount,
@@ -465,6 +471,7 @@ export interface EpisodePayload {
   image: string | null;
   duration: number | null;
   premiere: boolean;
+  imdbId?: string | null;
   servers: StreamServer[];
   url: string;
   hash: string;
@@ -510,6 +517,8 @@ export function parseEpisodePayload(payload: unknown, baseUrl: string): EpisodeP
   const cleanDesc = typeof info.description === 'string' ? htmlToText(info.description) : '';
   const cleanImg = typeof info.image === 'string' ? absoluteUrl(info.image, SOURCE_ORIGIN) : null;
 
+  const imdbId = servers.map((s) => extractImdbIdFromUrl(s.url)).find(Boolean) ?? null;
+
   return {
     season,
     number,
@@ -518,6 +527,7 @@ export function parseEpisodePayload(payload: unknown, baseUrl: string): EpisodeP
     image: cleanImg,
     duration,
     premiere: Number(info.estreno ?? 0) > 0,
+    imdbId,
     servers,
     url: `${baseUrl}${hash}`,
     hash,

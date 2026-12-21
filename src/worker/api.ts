@@ -1,10 +1,15 @@
 /** API pública + endpoints administrativos. Todo en D1/KV (plan gratuito). */
 
 import type { ExecutionContext } from '@cloudflare/workers-types';
+import { SOURCE_ORIGIN } from '../core/config.ts';
+import { fetchJson, fetchText } from '../core/http.ts';
+import { parseDetail, parseEpisodePayload } from '../core/parse.ts';
+import { groupServers, isEmbedAggregatorUrl, resolveServers } from '../core/servers.ts';
+import type { Episode, StreamServer, Title, TitleStub } from '../core/types.ts';
 import { KV_KEYS } from './env.ts';
 import type { Env } from './env.ts';
 import { ADMIN_HTML } from './admin.ts';
-import type { Title, TitleStub } from '../core/types.ts';
+import { ensureSchema } from './schema.ts';
 import {
   advanceJob, cancelJob, getJobStatus, listJobs, resumeJob, startJob,
 } from './engine.ts';
@@ -425,6 +430,87 @@ async function handleStep(request: Request, env: Env): Promise<Response> {
   return json({ ok: true, advanced: body.jobId, done: updated.finished === 1, job: jobView(updated) }, request, env, 200, noStore);
 }
 
+async function loadTitleRecord(
+  env: Env,
+  type: 'movie' | 'series',
+  slug: string,
+): Promise<{ raw: string; title: Title | null; fromKvKey: boolean } | null> {
+  const kvKey = `title:${type}:${slug}`;
+  const kvRaw = await env.CATALOG_CACHE.get(kvKey);
+  if (kvRaw) {
+    return { raw: kvRaw, title: safeJsonParse<Title | null>(kvRaw, null), fromKvKey: true };
+  }
+
+  try {
+    const row = await env.CATALOG_DB
+      .prepare('SELECT data FROM titles WHERE key = ?')
+      .bind(`${type}:${slug}`)
+      .first<{ data: string }>();
+    if (row?.data) {
+      return { raw: row.data, title: safeJsonParse<Title | null>(row.data, null), fromKvKey: false };
+    }
+  } catch { /* tabla aún no inicializada */ }
+
+  const sectionRaw = await env.CATALOG_CACHE.get(type === 'movie' ? KV_KEYS.movies : KV_KEYS.series);
+  const parsed = safeJsonParse<{ items?: Title[] } | null>(sectionRaw, null);
+  const found = parsed?.items?.find((item) => item.slug === slug);
+  if (found) {
+    return { raw: JSON.stringify(found), title: found, fromKvKey: false };
+  }
+  return null;
+}
+
+function hasResolvedServers(servers: StreamServer[] | undefined): boolean {
+  return Array.isArray(servers)
+    && servers.length > 0
+    && servers.every((s) => Boolean(s?.url) && !isEmbedAggregatorUrl(s.url));
+}
+
+function filterServersByQuery(
+  servers: StreamServer[],
+  url: URL,
+): { ok: true; servers: StreamServer[] } | { ok: false; message: string } {
+  const rawKind = url.searchParams.get('kind')?.trim().toLowerCase() ?? '';
+  if (rawKind && rawKind !== 'stream' && rawKind !== 'download') {
+    return { ok: false, message: 'Parámetro "kind" inválido. Usa "stream" o "download".' };
+  }
+  const rawLang = url.searchParams.get('lang')?.trim().toUpperCase() ?? '';
+  let out = servers;
+  if (rawKind) {
+    out = out.filter((s) => (s.kind ?? 'stream') === rawKind);
+  }
+  if (rawLang) {
+    out = out.filter((s) => (s.language ?? '').toUpperCase() === rawLang);
+  }
+  return { ok: true, servers: out };
+}
+
+function cachedJsonResponse(
+  payload: unknown,
+  request: Request,
+  env: Env,
+  cacheControl: string,
+  extraHeaders?: Record<string, string>,
+): Response {
+  const raw = JSON.stringify(payload);
+  const etag = etagFor(raw);
+  const headers: Record<string, string> = {
+    ...JSON_HEADERS,
+    ...SECURITY_HEADERS,
+    ETag: etag,
+    'Cache-Control': cacheControl,
+    ...cors(request, env),
+    ...extraHeaders,
+  };
+  if (cacheControl !== 'no-store' && matchesIfNoneMatch(request.headers.get('If-None-Match'), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(raw, { status: 200, headers });
+}
+
 /** Sirve ficha individual desde KV, o con respaldo en D1 y artefactos de sección. */
 async function serveTitle(
   env: Env,
@@ -432,30 +518,12 @@ async function serveTitle(
   type: 'movie' | 'series',
   slug: string,
 ): Promise<Response> {
-  const kvKey = `title:${type}:${slug}`;
-  let raw = await env.CATALOG_CACHE.get(kvKey);
-
-  if (!raw) {
-    try {
-      const row = await env.CATALOG_DB
-        .prepare('SELECT data FROM titles WHERE key = ?')
-        .bind(`${type}:${slug}`)
-        .first<{ data: string }>();
-      if (row?.data) raw = row.data;
-    } catch { /* tabla aún no inicializada */ }
-  }
-
-  if (!raw) {
-    const sectionRaw = await env.CATALOG_CACHE.get(type === 'movie' ? KV_KEYS.movies : KV_KEYS.series);
-    const parsed = safeJsonParse<{ items?: Title[] } | null>(sectionRaw, null);
-    const found = parsed?.items?.find((item) => item.slug === slug);
-    if (found) raw = JSON.stringify(found);
-  }
-
-  if (!raw) {
+  const loaded = await loadTitleRecord(env, type, slug);
+  if (!loaded) {
     return error('Título no disponible todavía. Ejecuta un scrape primero.', request, env, 404);
   }
 
+  const raw = loaded.raw;
   const etag = etagFor(raw);
   const headers: Record<string, string> = {
     ...JSON_HEADERS,
@@ -471,6 +539,291 @@ async function serveTitle(
     return new Response(null, { status: 200, headers });
   }
   return new Response(raw, { status: 200, headers });
+}
+
+/**
+ * Sirve los servidores reales resueltos de un episodio (/api/episode/:slug/:season/:episode).
+ * Usa caché en D1 si ya fueron extraídos o los resuelve en vivo bajo demanda (incl. modo lite).
+ */
+async function serveEpisode(
+  env: Env,
+  request: Request,
+  url: URL,
+  slug: string,
+  season: number,
+  episodeNumber: number,
+): Promise<Response> {
+  const refresh = url.searchParams.get('refresh') === '1';
+  const titleKey = `series:${slug}`;
+  const seriesUrl = `${SOURCE_ORIGIN}/serie/${encodeURIComponent(slug)}`;
+
+  let episodeData: Episode | null = null;
+  let resolvedFromCache = false;
+
+  if (!refresh) {
+    try {
+      const row = await env.CATALOG_DB
+        .prepare('SELECT id, data, fetched FROM episodes WHERE title_key = ? AND season = ? AND number = ?')
+        .bind(titleKey, season, episodeNumber)
+        .first<{ id: number; data: string; fetched: number }>();
+      if (row?.data) {
+        const parsed = safeJsonParse<Episode | null>(row.data, null);
+        if (parsed) {
+          episodeData = parsed;
+          if (row.fetched === 1 && hasResolvedServers(parsed.servers)) {
+            resolvedFromCache = true;
+          }
+        }
+      }
+    } catch { /* tabla aún no inicializada */ }
+
+    if (!resolvedFromCache) {
+      const titleLoaded = await loadTitleRecord(env, 'series', slug);
+      const fromTitle = titleLoaded?.title?.seasons
+        ?.find((s) => s.number === season)
+        ?.episodes.find((ep) => ep.number === episodeNumber);
+      if (fromTitle) {
+        episodeData = episodeData ?? fromTitle;
+        if (hasResolvedServers(fromTitle.servers)) {
+          episodeData = fromTitle;
+          resolvedFromCache = true;
+        }
+      }
+    }
+  }
+
+  if (!resolvedFromCache) {
+    try {
+      const endpoint = `${seriesUrl}/episodio/${season}/${episodeNumber}`;
+      const payload = await fetchJson<unknown>(endpoint, { retries: 2, timeoutMs: 12_000 });
+      const extra = parseEpisodePayload(payload, seriesUrl);
+      if (!extra) {
+        return error('Episodio no encontrado en el origen.', request, env, 404);
+      }
+      const resolved = extra.servers.length > 0
+        ? await resolveServers(extra.servers, { referer: seriesUrl })
+        : { servers: [], imdbId: extra.imdbId ?? null };
+
+      const base: Episode = episodeData ?? {
+        season,
+        number: episodeNumber,
+        title: `Episodio ${episodeNumber}`,
+        description: null,
+        image: null,
+        duration: null,
+        premiere: false,
+        url: `${seriesUrl}#s${season}-e${episodeNumber}`,
+        hash: `#s${season}-e${episodeNumber}`,
+        servers: [],
+      };
+      episodeData = {
+        ...base,
+        title: extra.title || base.title,
+        description: extra.description ?? base.description,
+        image: extra.image ?? base.image,
+        duration: extra.duration ?? base.duration,
+        premiere: extra.premiere || base.premiere,
+        imdbId: resolved.imdbId ?? extra.imdbId ?? base.imdbId ?? null,
+        servers: resolved.servers,
+        url: extra.url || base.url,
+        hash: extra.hash || base.hash,
+      };
+
+      try {
+        await ensureSchema(env.CATALOG_DB);
+        await env.CATALOG_DB.prepare(
+          `INSERT INTO episodes (title_key, season, number, fetched, server_count, data)
+           VALUES (?, ?, ?, 1, ?, ?)
+           ON CONFLICT(title_key, season, number) DO UPDATE SET
+             fetched = 1, server_count = excluded.server_count, data = excluded.data`,
+        ).bind(titleKey, season, episodeNumber, episodeData.servers.length, JSON.stringify(episodeData)).run();
+      } catch { /* no bloquear respuesta si D1 no está listo */ }
+    } catch (err) {
+      if (!episodeData) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return error(`No se pudieron resolver los servidores del episodio (${msg}).`, request, env, 502);
+      }
+    }
+  }
+
+  const filtered = filterServersByQuery(episodeData?.servers ?? [], url);
+  if (!filtered.ok) return error(filtered.message, request, env, 400);
+  const grouped = groupServers(filtered.servers);
+
+  return cachedJsonResponse({
+    ok: true,
+    slug,
+    season,
+    episode: episodeNumber,
+    title: episodeData?.title ?? `Episodio ${episodeNumber}`,
+    description: episodeData?.description ?? null,
+    image: episodeData?.image ?? null,
+    duration: episodeData?.duration ?? null,
+    premiere: Boolean(episodeData?.premiere),
+    imdbId: episodeData?.imdbId ?? null,
+    url: episodeData?.url ?? `${seriesUrl}#s${season}-e${episodeNumber}`,
+    count: grouped.servers.length,
+    streamsCount: grouped.streams.length,
+    downloadsCount: grouped.downloads.length,
+    languages: grouped.languages,
+    servers: grouped.servers,
+    streams: grouped.streams,
+    downloads: grouped.downloads,
+    byLanguage: grouped.byLanguage,
+  }, request, env, refresh ? 'no-store' : 'public, max-age=300, stale-while-revalidate=3600', {
+    'X-Cache': resolvedFromCache ? 'HIT' : 'MISS',
+  });
+}
+
+/**
+ * Sirve los servidores reales de una película o el mapa de servidores de una serie.
+ * Soporta ?lang=LAT, ?kind=stream|download, ?refresh=1 y (en series) ?season=1&episode=1.
+ */
+async function serveTitleServers(
+  env: Env,
+  request: Request,
+  url: URL,
+  type: 'movie' | 'series',
+  slug: string,
+): Promise<Response> {
+  if (type === 'series') {
+    const rawSeason = url.searchParams.get('season');
+    const rawEpisode = url.searchParams.get('episode');
+    if (rawSeason !== null || rawEpisode !== null) {
+      const s = Number(rawSeason);
+      const e = Number(rawEpisode);
+      if (!Number.isInteger(s) || s < 1 || !Number.isInteger(e) || e < 1) {
+        return error('Parámetros "season" y "episode" deben ser enteros positivos.', request, env, 400);
+      }
+      return serveEpisode(env, request, url, slug, s, e);
+    }
+
+    const loaded = await loadTitleRecord(env, 'series', slug);
+    if (!loaded?.title) {
+      return error('Serie no encontrada. Ejecuta un scrape primero o usa /api/episode/:slug/:season/:episode.', request, env, 404);
+    }
+    const title = loaded.title;
+    const epOverlay = new Map<string, Episode>();
+    try {
+      const rows = await env.CATALOG_DB
+        .prepare('SELECT season, number, data FROM episodes WHERE title_key = ? AND fetched = 1')
+        .bind(`series:${slug}`)
+        .all<{ season: number; number: number; data: string }>();
+      for (const r of rows.results ?? []) {
+        const parsed = safeJsonParse<Episode | null>(r.data, null);
+        if (parsed) epOverlay.set(`${r.season}x${r.number}`, parsed);
+      }
+    } catch { /* sin overlay D1 */ }
+
+    let totalServers = 0;
+    let resolvedEpisodes = 0;
+    const seasonsOut = [];
+    for (const season of title.seasons ?? []) {
+      const epsOut = [];
+      for (const ep of season.episodes ?? []) {
+        const current = epOverlay.get(`${ep.season}x${ep.number}`) ?? ep;
+        const filtered = filterServersByQuery(current.servers ?? [], url);
+        if (!filtered.ok) return error(filtered.message, request, env, 400);
+        const grouped = groupServers(filtered.servers);
+        if (grouped.servers.length > 0) resolvedEpisodes++;
+        totalServers += grouped.servers.length;
+        epsOut.push({
+          season: current.season,
+          episode: current.number,
+          title: current.title,
+          duration: current.duration,
+          imdbId: current.imdbId ?? null,
+          endpoint: `/api/episode/${encodeURIComponent(slug)}/${current.season}/${current.number}`,
+          count: grouped.servers.length,
+          streamsCount: grouped.streams.length,
+          downloadsCount: grouped.downloads.length,
+          languages: grouped.languages,
+          servers: grouped.servers,
+          streams: grouped.streams,
+          downloads: grouped.downloads,
+        });
+      }
+      seasonsOut.push({ number: season.number, episodes: epsOut });
+    }
+
+    return cachedJsonResponse({
+      ok: true,
+      type: 'series',
+      slug: title.slug,
+      title: title.title,
+      imdbId: title.imdbId ?? null,
+      seasonsCount: seasonsOut.length,
+      episodesCount: title.episodesCount,
+      resolvedEpisodes,
+      totalServers,
+      seasons: seasonsOut,
+    }, request, env, 'public, max-age=300, stale-while-revalidate=3600');
+  }
+
+  // Película
+  const refresh = url.searchParams.get('refresh') === '1';
+  const loaded = await loadTitleRecord(env, 'movie', slug);
+  let title = loaded?.title ?? null;
+  let servers: StreamServer[] = title?.servers ?? [];
+  let imdbId: string | null = title?.imdbId ?? null;
+  let cached = false;
+
+  if (!refresh && hasResolvedServers(servers)) {
+    cached = true;
+  } else {
+    try {
+      const movieUrl = title?.url || `${SOURCE_ORIGIN}/pelicula/${encodeURIComponent(slug)}`;
+      const rawToResolve = !refresh && servers.length > 0
+        ? servers
+        : parseDetail(await fetchText(movieUrl, { retries: 2, timeoutMs: 12_000 }), movieUrl).servers;
+      const resolved = await resolveServers(rawToResolve, { referer: movieUrl });
+      servers = resolved.servers;
+      imdbId = resolved.imdbId ?? imdbId;
+
+      if (title && servers.length > 0) {
+        const updated: Title = { ...title, servers, ...(imdbId ? { imdbId } : {}) };
+        title = updated;
+        try {
+          await env.CATALOG_DB
+            .prepare('UPDATE titles SET data = ?, server_count = ? WHERE key = ?')
+            .bind(JSON.stringify(updated), servers.length, `movie:${slug}`)
+            .run();
+        } catch { /* ignore */ }
+        if (loaded?.fromKvKey) {
+          try {
+            await env.CATALOG_CACHE.put(`title:movie:${slug}`, JSON.stringify(updated));
+          } catch { /* ignore */ }
+        }
+      }
+    } catch (err) {
+      if (!title) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return error(`No se pudieron resolver los servidores de la película (${msg}).`, request, env, 502);
+      }
+    }
+  }
+
+  const filtered = filterServersByQuery(servers, url);
+  if (!filtered.ok) return error(filtered.message, request, env, 400);
+  const grouped = groupServers(filtered.servers);
+
+  return cachedJsonResponse({
+    ok: true,
+    type: 'movie',
+    slug,
+    title: title?.title ?? slug,
+    imdbId,
+    count: grouped.servers.length,
+    streamsCount: grouped.streams.length,
+    downloadsCount: grouped.downloads.length,
+    languages: grouped.languages,
+    servers: grouped.servers,
+    streams: grouped.streams,
+    downloads: grouped.downloads,
+    byLanguage: grouped.byLanguage,
+  }, request, env, refresh ? 'no-store' : 'public, max-age=300, stale-while-revalidate=3600', {
+    'X-Cache': cached ? 'HIT' : 'MISS',
+  });
 }
 
 async function routeRequest(
@@ -514,10 +867,11 @@ async function routeRequest(
       endpoints: [
         'GET /api/meta', 'GET /api/status', 'GET /api/search?q=', 'GET /api/index',
         'GET /api/catalog', 'GET /api/catalog/movies', 'GET /api/catalog/series',
-        'GET /api/title/:type/:slug', 'GET /api/file/:name',
+        'GET /api/title/:type/:slug', 'GET /api/title/:type/:slug/servers',
+        'GET /api/episode/:slug/:season/:episode', 'GET /api/file/:name',
         'GET /admin',
-        'POST /api/scrape', 'GET /api/scrape/:id', 'POST /api/scrape/:id/cancel',
-        'POST /api/scrape/:id/resume',
+        'POST /api/scrape', 'POST /api/scrape/:id/step', 'GET /api/scrape/:id',
+        'POST /api/scrape/:id/cancel', 'POST /api/scrape/:id/resume',
       ],
     }, request, env);
   }
@@ -580,6 +934,27 @@ async function routeRequest(
     const key = allowed[name];
     if (!key) return error('Archivo no permitido.', request, env, 404);
     return serveCachedJson(env, request, key, name);
+  }
+
+  const titleServersMatch = /^\/api\/title\/(movie|series)\/([^/]+)\/servers$/.exec(path);
+  if (titleServersMatch) {
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+    let slug = titleServersMatch[2]!;
+    try { slug = decodeURIComponent(slug); } catch { /* se usa tal cual */ }
+    return serveTitleServers(env, request, url, titleServersMatch[1] as 'movie' | 'series', slug);
+  }
+
+  const episodeMatch = /^\/api\/episode\/([^/]+)\/([^/]+)\/([^/]+)$/.exec(path);
+  if (episodeMatch) {
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+    let slug = episodeMatch[1]!;
+    try { slug = decodeURIComponent(slug); } catch { /* se usa tal cual */ }
+    const season = Number(episodeMatch[2]);
+    const episodeNumber = Number(episodeMatch[3]);
+    if (!Number.isInteger(season) || season < 1 || !Number.isInteger(episodeNumber) || episodeNumber < 1) {
+      return error('Temporada y episodio deben ser enteros positivos.', request, env, 400);
+    }
+    return serveEpisode(env, request, url, slug, season, episodeNumber);
   }
 
   const titleMatch = /^\/api\/title\/(movie|series)\/([^/]+)$/.exec(path);

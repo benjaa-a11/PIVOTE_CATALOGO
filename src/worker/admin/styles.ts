@@ -959,19 +959,71 @@ export const ADMIN_STYLES = `
     padding: 8px 14px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
   }
+
+  .ep-item {
+    border-bottom: 1px solid var(--border);
+    padding: 8px 0;
+  }
+
+  .ep-item:last-child { border-bottom: 0; }
 
   .ep-row {
     display: flex;
+    align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 6px 0;
-    border-bottom: 1px solid var(--border);
     font-size: 13px;
+    flex-wrap: wrap;
   }
 
-  .ep-row:last-child { border-bottom: 0; }
+  .ep-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .ep-servers-box {
+    margin-top: 10px;
+    padding-top: 8px;
+  }
+
+  .srv-host {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-muted);
+    margin-top: 1px;
+  }
+
+  .srv-lang {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .srv-kind-stream { color: var(--accent); font-weight: 600; font-size: 12px; white-space: nowrap; }
+  .srv-kind-download { color: var(--ink-secondary); font-weight: 500; font-size: 12px; white-space: nowrap; }
+
+  .srv-url-cell {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    word-break: break-all;
+    max-width: 340px;
+  }
+
+  .srv-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
 
   /* Pagination */
   .pagination {
