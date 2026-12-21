@@ -108,10 +108,17 @@ npm.cmd run validate
    ```
 
 2. Crear el namespace KV y copiar el `id` devuelto a `wrangler.toml`
-   (reemplazar `REPLACE_WITH_YOUR_KV_NAMESPACE_ID`):
+   (reemplazar `REPLACE_WITH_YOUR_KV_NAMESPACE_ID`). El nombre del Worker es `catalogo`
+   para coincidir con el nombre esperado por Cloudflare Builds:
 
    ```powershell
    npx.cmd wrangler kv namespace create CATALOG_CACHE
+   ```
+
+   Alternativa con auto-actualización del config:
+
+   ```powershell
+   npx.cmd wrangler kv namespace create CATALOG_CACHE --binding CATALOG_CACHE --update-config
    ```
 
 3. Autenticar y definir el secreto administrativo:
@@ -136,7 +143,14 @@ npm.cmd run validate
    Equivalentemente: `npx.cmd wrangler deploy`.
 
 > Para CI, usa `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` en lugar de `wrangler login`.
-> Nunca subas `ADMIN_TOKEN` al repositorio.
+> Nunca subas `ADMIN_TOKEN` al repositorio. En GitHub Actions, esos dos valores se configuran
+> como secrets del repo; en Cloudflare Builds ya los aporta la plataforma.
+>
+> Después del deploy define el token administrativo una sola vez:
+>
+> ```powershell
+> npx.cmd wrangler secret put ADMIN_TOKEN --name catalogo
+> ```
 
 ### Recomendación de plan
 

@@ -1,7 +1,7 @@
 # Pivote · Catálogo Pelisplushd
 # El scrape NUNCA corre por cron: solo tras POST /api/scrape con ADMIN_TOKEN.
 
-name = "pivote-pelisplushd-catalog"
+name = "catalogo"
 main = "src/index.ts"
 compatibility_date = "2026-12-21"
 
