@@ -7,7 +7,7 @@
 import type { D1Database, ExecutionContext } from '@cloudflare/workers-types';
 import { LIST_ENDPOINTS, SOURCE_ORIGIN } from '../core/config.ts';
 import { normalizeSearch } from '../core/html.ts';
-import { fetchJson, fetchText } from '../core/http.ts';
+import { fetchJson, fetchText, mapLimit } from '../core/http.ts';
 import { makeTitle, serializeArtifacts, sortTitles } from '../core/normalize.ts';
 import { parseDetail, parseEpisodePayload, parseListPage } from '../core/parse.ts';
 import type { ListingItem } from '../core/parse.ts';
@@ -22,6 +22,10 @@ import { ensureSchema } from './schema.ts';
 const LIST_BATCH = 8;
 const TITLE_BATCH = 6;
 const EPISODE_BATCH = 30;
+const LIST_CONCURRENCY = 4;
+const TITLE_CONCURRENCY = 4;
+const EPISODE_CONCURRENCY = 5;
+const KV_CONCURRENCY = 6;
 
 type Phase = 'discover' | 'enrichTitles' | 'enrichEpisodes' | 'assemble' | 'done' | 'cancelled' | 'error';
 
@@ -129,6 +133,11 @@ export async function startJob(
   pageLimit = 0,
 ): Promise<{ jobId: string; runToken: string }> {
   await ensureSchema(env.CATALOG_DB);
+  await env.CATALOG_DB.batch([
+    env.CATALOG_DB.prepare('DELETE FROM discovered'),
+    env.CATALOG_DB.prepare('DELETE FROM titles'),
+    env.CATALOG_DB.prepare('DELETE FROM episodes'),
+  ]);
   const jobId = `scrape-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
   const runToken = crypto.randomUUID();
   const now = new Date().toISOString();
@@ -268,7 +277,13 @@ async function insertDiscovered(
   items: ListingItem[],
 ): Promise<number> {
   if (items.length === 0) return 0;
-  const statements = items.map((item) => db.prepare(
+  const unique = new Map<string, ListingItem>();
+  for (const item of items) {
+    const key = discoveredKey(item.type, item.slug);
+    if (!unique.has(key)) unique.set(key, item);
+  }
+  const deduped = [...unique.values()];
+  const statements = deduped.map((item) => db.prepare(
     `INSERT OR IGNORE INTO discovered
       (key, type, slug, url, title, year, poster, rating, rating_raw)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -277,7 +292,7 @@ async function insertDiscovered(
     item.year, item.poster, item.ratingValue, item.ratingRaw,
   ));
   await db.batch(statements);
-  return items.length;
+  return deduped.length;
 }
 
 async function discoverStep(
@@ -287,25 +302,38 @@ async function discoverStep(
   job: JobRow,
 ): Promise<void> {
   // La primera invocación descubre el total de páginas de cada sección.
-  if (job.max_movie_pages === 0) {
-    const [movieHtml, seriesHtml] = await Promise.all([
+  if (job.max_movie_pages === 0 && job.max_series_pages === 0) {
+    const [movieRes, seriesRes] = await Promise.allSettled([
       fetchText(LIST_ENDPOINTS.movie),
       fetchText(LIST_ENDPOINTS.series),
     ]);
-    const movie = parseListPage(movieHtml, LIST_ENDPOINTS.movie);
-    const series = parseListPage(seriesHtml, LIST_ENDPOINTS.series);
-    const inserted = await insertDiscovered(env.CATALOG_DB, [...movie.items, ...series.items]);
+    if (movieRes.status === 'rejected' && seriesRes.status === 'rejected') {
+      throw movieRes.reason instanceof Error ? movieRes.reason : new Error(String(movieRes.reason));
+    }
+
+    let initErrors = 0;
+    const movie = movieRes.status === 'fulfilled'
+      ? parseListPage(movieRes.value, LIST_ENDPOINTS.movie)
+      : (initErrors++, console.error('listado películas p1:', movieRes.reason), { items: [] as ListingItem[], maxPage: 0 });
+    const series = seriesRes.status === 'fulfilled'
+      ? parseListPage(seriesRes.value, LIST_ENDPOINTS.series)
+      : (initErrors++, console.error('listado series p1:', seriesRes.reason), { items: [] as ListingItem[], maxPage: 0 });
+
+    await insertDiscovered(env.CATALOG_DB, [...movie.items, ...series.items]);
     const cap = job.page_limit && job.page_limit > 0 ? job.page_limit : 0;
     const maxMoviePages = cap ? Math.min(movie.maxPage, cap) : movie.maxPage;
     const maxSeriesPages = cap ? Math.min(series.maxPage, cap) : series.maxPage;
+    const doneDiscovering = maxMoviePages <= 1 && maxSeriesPages <= 1;
+
     await updateJob(env.CATALOG_DB, job.id, {
+      phase: doneDiscovering ? 'enrichTitles' : 'discover',
       max_movie_pages: maxMoviePages,
       max_series_pages: maxSeriesPages,
       discovered_movie: movie.items.length,
       discovered_series: series.items.length,
+      errors: job.errors + initErrors,
       updated_at: new Date().toISOString(),
     });
-    void inserted;
     scheduleStep(env, request, ctx, job.id, job.run_token);
     return;
   }
@@ -331,20 +359,34 @@ async function discoverStep(
     return;
   }
 
-  const pages = [];
+  const pages: number[] = [];
   for (let page = start; page <= end; page++) pages.push(page);
-  const results = await Promise.all(pages.map(async (page) => {
-    const url = `${LIST_ENDPOINTS[type]}?page=${page}`;
-    return parseListPage(await fetchText(url), url).items;
-  }));
-  const items = results.flat();
-  await insertDiscovered(env.CATALOG_DB, items);
 
-  const patch: Partial<JobRow> = { updated_at: new Date().toISOString() };
-  if (type === 'movie') patch.movie_page = end + 1;
-  else patch.series_page = end + 1;
-  if (type === 'movie') patch.discovered_movie = job.discovered_movie + items.length;
-  else patch.discovered_series = job.discovered_series + items.length;
+  let pageErrors = 0;
+  const results = await mapLimit(pages, LIST_CONCURRENCY, async (page) => {
+    const url = `${LIST_ENDPOINTS[type]}?page=${page}`;
+    try {
+      return parseListPage(await fetchText(url), url).items;
+    } catch (error) {
+      pageErrors++;
+      console.error(`listado ${type} p${page}:`, error);
+      return [] as ListingItem[];
+    }
+  });
+  const items = results.flat();
+  const insertedCount = await insertDiscovered(env.CATALOG_DB, items);
+
+  const patch: Partial<JobRow> = {
+    updated_at: new Date().toISOString(),
+    errors: job.errors + pageErrors,
+  };
+  if (type === 'movie') {
+    patch.movie_page = end + 1;
+    patch.discovered_movie = job.discovered_movie + insertedCount;
+  } else {
+    patch.series_page = end + 1;
+    patch.discovered_series = job.discovered_series + insertedCount;
+  }
   await updateJob(env.CATALOG_DB, job.id, patch);
   scheduleStep(env, request, ctx, job.id, job.run_token);
 }
@@ -370,35 +412,40 @@ async function enrichTitlesStep(
   }
 
   const scrapedAt = new Date().toISOString();
-  const statements = [];
   let failures = 0;
-  for (const row of rows.results) {
+  const fetchedTitles = await mapLimit(rows.results, TITLE_CONCURRENCY, async (row) => {
     try {
       const detail = parseDetail(await fetchText(row.url), row.url);
-      const title: Title = makeTitle({ listing: listingFromRow(row), detail }, scrapedAt);
-      statements.push(env.CATALOG_DB.prepare(
-        `INSERT OR REPLACE INTO titles
-          (key, type, slug, url, title, title_norm, year, rating, poster, has_synopsis, server_count, data)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        discoveredKey(title.type, title.slug), title.type, title.slug, title.url, title.title,
-        normalizeSearch(title.title), title.year, title.rating.value, title.images.poster,
-        title.synopsis ? 1 : 0, title.servers.length, JSON.stringify(title),
-      ));
-
-      const key = discoveredKey(title.type, title.slug);
-      for (const season of title.seasons) {
-        for (const episode of season.episodes) {
-          statements.push(env.CATALOG_DB.prepare(
-            `INSERT OR IGNORE INTO episodes
-              (title_key, season, number, fetched, server_count, data)
-             VALUES (?, ?, ?, 0, 0, ?)`,
-          ).bind(key, episode.season, episode.number, JSON.stringify(episode)));
-        }
-      }
+      return makeTitle({ listing: listingFromRow(row), detail }, scrapedAt);
     } catch (error) {
       failures++;
       console.error(`ficha ${row.url}:`, error);
+      return null;
+    }
+  });
+
+  const statements = [];
+  for (const title of fetchedTitles) {
+    if (!title) continue;
+    const key = discoveredKey(title.type, title.slug);
+    statements.push(env.CATALOG_DB.prepare(
+      `INSERT OR REPLACE INTO titles
+        (key, type, slug, url, title, title_norm, year, rating, poster, has_synopsis, server_count, data)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      key, title.type, title.slug, title.url, title.title,
+      normalizeSearch(title.title), title.year, title.rating.value, title.images.poster,
+      title.synopsis ? 1 : 0, title.servers.length, JSON.stringify(title),
+    ));
+
+    for (const season of title.seasons) {
+      for (const episode of season.episodes) {
+        statements.push(env.CATALOG_DB.prepare(
+          `INSERT OR IGNORE INTO episodes
+            (title_key, season, number, fetched, server_count, data)
+           VALUES (?, ?, ?, 0, 0, ?)`,
+        ).bind(key, episode.season, episode.number, JSON.stringify(episode)));
+      }
     }
   }
 
@@ -433,10 +480,10 @@ async function enrichEpisodesStep(
     return;
   }
 
-  const statements = [];
   let errors = 0;
-  for (const row of rows.results) {
+  const statements = await mapLimit(rows.results, EPISODE_CONCURRENCY, async (row) => {
     try {
+      if (!row.url) throw new Error('url de serie faltante');
       const endpoint = `${row.url.replace(/\/$/, '')}/episodio/${row.season}/${row.number}`;
       const payload = await fetchJson<unknown>(endpoint, { retries: 2 });
       const extra = parseEpisodePayload(payload, row.url);
@@ -453,18 +500,19 @@ async function enrichEpisodesStep(
         url: extra.url || base.url,
         hash: extra.hash || base.hash,
       };
-      statements.push(env.CATALOG_DB.prepare(
+      return env.CATALOG_DB.prepare(
         'UPDATE episodes SET data = ?, fetched = 1, server_count = ? WHERE id = ?',
-      ).bind(JSON.stringify(merged), merged.servers.length, row.id));
+      ).bind(JSON.stringify(merged), merged.servers.length, row.id);
     } catch (error) {
       errors++;
       console.error(`episodio ${row.title_key} ${row.season}x${row.number}:`, error);
-      statements.push(env.CATALOG_DB.prepare(
+      return env.CATALOG_DB.prepare(
         'UPDATE episodes SET fetched = 1 WHERE id = ?',
-      ).bind(row.id));
+      ).bind(row.id);
     }
-  }
-  await env.CATALOG_DB.batch(statements);
+  });
+
+  if (statements.length) await env.CATALOG_DB.batch(statements);
   await updateJob(env.CATALOG_DB, job.id, {
     processed_episodes: job.processed_episodes + rows.results.length,
     errors: job.errors + errors,
@@ -484,22 +532,22 @@ export async function publishCatalog(
 ): Promise<CatalogManifest> {
   const artifacts = serializeArtifacts(catalog);
   const encoder = new TextEncoder();
-  const files: ManifestFile[] = [];
-  for (const [key, value] of Object.entries(artifacts)) {
+  const artifactEntries = Object.entries(artifacts);
+  const files = await mapLimit(artifactEntries, KV_CONCURRENCY, async ([key, value]) => {
     const encoded = encoder.encode(value);
     const digest = await crypto.subtle.digest('SHA-256', encoded);
-    files.push({
+    await env.CATALOG_CACHE.put(key, value);
+    return {
       key,
       bytes: encoded.length,
       sha256: [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join(''),
-    });
-    await env.CATALOG_CACHE.put(key, value);
-  }
+    } satisfies ManifestFile;
+  });
 
   const all = [...catalog.movies, ...catalog.series];
-  for (const title of all) {
+  await mapLimit(all, KV_CONCURRENCY, async (title) => {
     await env.CATALOG_CACHE.put(`title:${title.type}:${title.slug}`, JSON.stringify(title));
-  }
+  });
 
   const manifest: CatalogManifest = {
     schema: catalog.meta.schema,
@@ -507,18 +555,17 @@ export async function publishCatalog(
     source: catalog.meta.source,
     files,
   };
-  await env.CATALOG_CACHE.put(KV_KEYS.manifest, JSON.stringify(manifest));
-  await env.CATALOG_CACHE.put(KV_KEYS.meta, JSON.stringify(catalog.meta));
-
-  if (runInfo) {
-    await env.CATALOG_CACHE.put(KV_KEYS.lastRun, JSON.stringify({
+  await Promise.all([
+    env.CATALOG_CACHE.put(KV_KEYS.manifest, JSON.stringify(manifest)),
+    env.CATALOG_CACHE.put(KV_KEYS.meta, JSON.stringify(catalog.meta)),
+    ...(runInfo ? [env.CATALOG_CACHE.put(KV_KEYS.lastRun, JSON.stringify({
       jobId: runInfo.jobId,
       status: 'complete',
       mode: runInfo.mode,
       meta: catalog.meta,
       finishedAt: catalog.meta.finishedAt,
-    }));
-  }
+    }))] : []),
+  ]);
 
   return manifest;
 }
@@ -552,6 +599,8 @@ async function assembleStep(env: Env, job: JobRow): Promise<void> {
             ),
           }));
         }
+        title.seasonsCount = title.seasons.length;
+        title.episodesCount = title.seasons.reduce((acc, s) => acc + s.episodes.length, 0);
         return title;
       } catch {
         return null;
@@ -565,12 +614,14 @@ async function assembleStep(env: Env, job: JobRow): Promise<void> {
   const series = titles.filter((t) => t.type === 'series');
   const all = [...movies, ...series];
   const now = new Date().toISOString();
+  const rawDuration = new Date(now).getTime() - new Date(job.started_at).getTime();
+  const durationMs = Number.isFinite(rawDuration) && rawDuration >= 0 ? rawDuration : 0;
   const meta: CatalogMeta = {
     schema: `pivote-catalog/${SCHEMA_VERSION}`,
     source: SOURCE_ORIGIN,
     generatedAt: job.started_at,
     finishedAt: now,
-    durationMs: new Date(now).getTime() - new Date(job.started_at).getTime(),
+    durationMs,
     mode: job.mode,
     counts: {
       movies: movies.length,

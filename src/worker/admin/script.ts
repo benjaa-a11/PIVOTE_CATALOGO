@@ -40,8 +40,6 @@ export const ADMIN_SCRIPT = `
 
   var state = {
     view: 'overview',
-    token: null,
-    authenticated: false,
     mode: 'full',
     jobId: null,
     activeJob: null,
@@ -116,7 +114,6 @@ export const ADMIN_SCRIPT = `
   function api(path, opts) {
     var headers = { 'Accept': 'application/json' };
     if (opts && opts.body) headers['Content-Type'] = 'application/json';
-    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
     opts = opts || {};
     var merged = {};
     for (var k in (opts.headers || {})) merged[k] = opts.headers[k];
@@ -183,9 +180,10 @@ export const ADMIN_SCRIPT = `
         state.statusData = data;
         renderOverview(data);
         if (state.view === 'artifacts') renderArtifacts();
-        if (data && data.state && data.state.activeJobId && state.authenticated && !state.jobId) {
+        if (data && data.state && data.state.activeJobId && !state.jobId) {
           state.jobId = data.state.activeJobId;
           pollCurrentJob();
+          startPolling();
         }
       })
       .catch(function() {
@@ -197,8 +195,6 @@ export const ADMIN_SCRIPT = `
     var meta = data && data.meta ? data.meta : null;
     var st = data && data.state ? data.state : { status: 'idle' };
     var manifest = data && data.manifest ? data.manifest : null;
-
-    el('adminConfigWarning').hidden = !(data && data.adminConfigured === false);
 
     if (meta && meta.counts) {
       el('kpiMovies').textContent = fmtNum(meta.counts.movies);
@@ -229,69 +225,6 @@ export const ADMIN_SCRIPT = `
     el('kpiStateNote').textContent = 'Estado: ' + statusLabel;
   }
 
-  /* ---- Autenticación ---- */
-  function setAuthenticated(ok) {
-    state.authenticated = ok;
-    el('panel').hidden = !ok;
-    el('disconnectBtn').hidden = !ok;
-    el('connect').textContent = ok ? 'Conectado' : 'Conectar';
-    el('topbarAuthText').textContent = ok ? 'Admin autenticado' : 'Sesión sin autenticar';
-    if (ok) {
-      try { sessionStorage.setItem('pivote_admin_token', state.token || ''); } catch (_) {}
-      loadJobsHistory();
-    } else {
-      try { sessionStorage.removeItem('pivote_admin_token'); } catch (_) {}
-      stopPolling();
-    }
-  }
-
-  function verifyAndConnect(tokenValue, silent) {
-    var trimmed = (tokenValue || '').trim();
-    if (!trimmed) {
-      if (!silent) showMsg('Token requerido. Ingresa tu ADMIN_TOKEN para conectar.', 'error');
-      return;
-    }
-    state.token = trimmed;
-    if (!silent) showMsg('Verificando token…', '');
-    api('/api/admin/verify', { method: 'GET' })
-      .then(function(r) {
-        return r.json().then(function(j) {
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          return j;
-        });
-      })
-      .then(function() {
-        setAuthenticated(true);
-        if (!silent) showMsg('Sesión administrativa verificada correctamente.', 'ok');
-      })
-      .catch(function(err) {
-        state.token = null;
-        setAuthenticated(false);
-        if (!silent) showMsg('Error: ' + err.message, 'error');
-      });
-  }
-
-  el('authForm').addEventListener('submit', function(e) {
-    e.preventDefault();
-    verifyAndConnect(el('token').value, false);
-  });
-
-  el('toggleTokenBtn').addEventListener('click', function() {
-    var input = el('token');
-    var show = input.type === 'password';
-    input.type = show ? 'text' : 'password';
-    this.textContent = show ? 'Ocultar' : 'Mostrar';
-  });
-
-  el('disconnectBtn').addEventListener('click', function() {
-    state.token = null;
-    state.jobId = null;
-    state.activeJob = null;
-    el('token').value = '';
-    setAuthenticated(false);
-    showMsg('Sesión cerrada.', '');
-  });
-
   /* ---- Selector de modo ---- */
   function setMode(mode) {
     state.mode = mode === 'lite' ? 'lite' : 'full';
@@ -307,7 +240,7 @@ export const ADMIN_SCRIPT = `
   function startPolling() {
     stopPolling();
     pollTimer = setInterval(function() {
-      if (state.authenticated && state.jobId) {
+      if (state.jobId) {
         pollCurrentJob();
       }
     }, 2000);
@@ -401,7 +334,7 @@ export const ADMIN_SCRIPT = `
   }
 
   function pollCurrentJob() {
-    if (!state.jobId || !state.authenticated) return;
+    if (!state.jobId) return;
     api('/api/scrape/' + encodeURIComponent(state.jobId), { method: 'GET' })
       .then(function(r) {
         return r.json().then(function(j) {
@@ -422,7 +355,6 @@ export const ADMIN_SCRIPT = `
   }
 
   function loadJobsHistory() {
-    if (!state.authenticated) return;
     api('/api/scrape', { method: 'GET' })
       .then(function(r) { return r.json(); })
       .then(function(j) {
@@ -905,7 +837,6 @@ export const ADMIN_SCRIPT = `
     var origin = window.location.origin;
     el('curlSnippet').textContent =
       'curl -X POST ' + origin + '/api/scrape \\\\\\n' +
-      '  -H "Authorization: Bearer $ADMIN_TOKEN" \\\\\\n' +
       '  -H "Content-Type: application/json" \\\\\\n' +
       '  -d \\'{"mode":"full","pageLimit":2}\\'';
   }
@@ -955,23 +886,14 @@ export const ADMIN_SCRIPT = `
 
   el('refreshAllBtn').addEventListener('click', function() {
     loadStatus();
-    if (state.authenticated) {
-      loadJobsHistory();
-      if (state.jobId) pollCurrentJob();
-    }
+    loadJobsHistory();
+    if (state.jobId) pollCurrentJob();
     if (state.view === 'explorer') loadExplorer();
   });
 
   /* ---- Inicialización ---- */
   renderEndpointList();
   loadStatus();
-
-  try {
-    var saved = sessionStorage.getItem('pivote_admin_token');
-    if (saved) {
-      el('token').value = saved;
-      verifyAndConnect(saved, true);
-    }
-  } catch (_) {}
+  loadJobsHistory();
 })();
 `;

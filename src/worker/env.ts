@@ -8,7 +8,7 @@ export interface Env {
   CATALOG_DB: D1Database;
   /** KV gratuito: estado pequeño, meta, índice y último run. */
   CATALOG_CACHE: KVNamespace;
-  ADMIN_TOKEN: string;
+  ADMIN_TOKEN?: string;
   ALLOWED_ORIGIN?: string;
 }
 

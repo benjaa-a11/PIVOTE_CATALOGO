@@ -58,3 +58,96 @@ test('normaliza la respuesta JSON de episodios', () => {
   assert.equal(payload.servers[0].url, 'https://embed69.org/f/tt43659288-1x01/');
   assert.equal(payload.premiere, true);
 });
+
+test('extrae contenedores con etiquetas anidadas, meta invertidos y limpia scripts/estilos', async () => {
+  const { firstByClass, allByClass, metaContent, htmlToText, absoluteUrl } = await import('../src/core/html.ts');
+  const html = `
+    <meta content="Título OG" property="og:title">
+    <meta content='Sinopsis meta' name='description'>
+    <div class='fiche-description'><p>Primera <b>línea</b></p><div class="inner">Segunda línea</div><script>alert(1)</script><style>.x{}</style><!-- oculto --></div>
+    <div class="fiche-description"><div>Otra</div></div>
+  `;
+  assert.equal(metaContent(html, 'og:title'), 'Título OG');
+  assert.equal(metaContent(html, 'description'), 'Sinopsis meta');
+  const first = firstByClass(html, 'fiche-description');
+  assert.match(first, /Segunda línea/);
+  assert.equal(allByClass(html, 'fiche-description').length, 2);
+  assert.equal(htmlToText(first), 'Primera línea\nSegunda línea');
+  assert.equal(absoluteUrl('javascript:void(0)'), null);
+  assert.equal(absoluteUrl('//cdn.example.com/p.jpg'), 'https://cdn.example.com/p.jpg');
+});
+
+test('tolera JSON-LD con comillas simples, comas finales, @type en array y fallbacks de rating/género/tráiler', () => {
+  const html = `
+    <meta content="Sinopsis desde meta" name="description">
+    <script type='application/ld+json'>
+      {"@type":["Movie"],"name":"Película Tolerante","genre":["Acción","Drama"],"aggregateRating":{"ratingValue":"8.4"},"trailer":{"embedUrl":"https://youtu.be/dQw4w9WgXcQ"},}
+    </script>
+    <h1 class="fiche-title">Película Tolerante</h1>
+    <a href="#option1">Srv1</a>
+    <script>
+      video[1] = 'https://embed.example/1';
+      video[2] = 'https://embed.example/1';
+      video[3] = 'javascript:evil()';
+    </script>
+  `;
+  const detail = parseDetail(html, 'https://pelisplushd.bz/pelicula/pelicula-%ZZ-tolerante');
+  assert.equal(detail.slug, 'pelicula-%ZZ-tolerante');
+  assert.equal(detail.synopsis, 'Sinopsis desde meta');
+  assert.equal(detail.rating.value, 8.4);
+  assert.equal(detail.rating.source, 'imdb');
+  assert.deepEqual(detail.genres.map((g) => g.name), ['Acción', 'Drama']);
+  assert.equal(detail.trailer.youtubeId, 'dQw4w9WgXcQ');
+  assert.equal(detail.servers.length, 1);
+  assert.equal(detail.servers[0].name, 'Srv1');
+  assert.equal(detail.servers[0].url, 'https://embed.example/1');
+});
+
+test('deduplica tarjetas en listados y soporta lazy data-src para pósters', () => {
+  const html = `
+    <a class="Posters-link" href="/pelicula/demo-uno-123">
+      <img data-src="/img/demo1.jpg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+      <p>VER Demo Uno (2025) Online Gratis</p>
+    </a>
+    <a class="Posters-link" href="/pelicula/demo-uno-123">
+      <img data-src="/img/demo1.jpg">
+      <p>Demo Uno (2025)</p>
+    </a>
+    <a class="Posters-link" href="/anime/ignorar-999">
+      <p>Anime (2025)</p>
+    </a>
+  `;
+  const list = parseListPage(html, 'https://pelisplushd.bz/peliculas?page=1');
+  assert.equal(list.items.length, 1);
+  assert.equal(list.items[0].title, 'Demo Uno');
+  assert.equal(list.items[0].poster, 'https://pelisplushd.bz/img/demo1.jpg');
+  assert.equal(list.items[0].year, 2025);
+});
+
+test('parseEpisodePayload limpia HTML, deduplica servidores y parsea duración ISO', () => {
+  const ep = parseEpisodePayload({
+    success: true,
+    data: {
+      hash: '#s2-e3',
+      episode: {
+        season: 2,
+        episode: 3,
+        title: '<b>Capítulo &amp; 3</b>',
+        description: '<p>Resumen <i>breve</i></p>',
+        duration: 'PT48M',
+        estreno: 1,
+      },
+      servers: [
+        { name: 'Embed69', url: 'https://embed69.org/f/x/', orden: 1 },
+        { name: 'Embed69', url: 'https://embed69.org/f/x/', orden: 2 },
+        { name: 'Bad', url: 'javascript:alert(1)', orden: 3 },
+      ],
+    },
+  }, 'https://pelisplushd.bz/serie/demo');
+  assert.equal(ep.title, 'Capítulo & 3');
+  assert.equal(ep.description, 'Resumen breve');
+  assert.equal(ep.duration, 48);
+  assert.equal(ep.premiere, true);
+  assert.equal(ep.servers.length, 1);
+});
+

@@ -199,18 +199,12 @@ test('servir JSON con ETag y 304 desde KV cache', async () => {
   assert.equal(cached.status, 304);
 });
 
-test('trigger manual requiere token, evita duplicados y permite cancelar', async () => {
+test('trigger manual es libre sin token, evita duplicados y permite cancelar', async () => {
   const { env, kv, ctx, db } = makeEnv();
   const body = JSON.stringify({ mode: 'lite' });
 
-  const unauthorized = await handleRequest(request('/api/scrape', {
-    method: 'POST', body, headers: { Authorization: 'Bearer wrong' },
-  }), env, ctx);
-  assert.equal(unauthorized.status, 401);
-
-  const auth = { Authorization: 'Bearer test-token' };
   const started = await handleRequest(request('/api/scrape', {
-    method: 'POST', body, headers: auth,
+    method: 'POST', body, headers: { 'Content-Type': 'application/json' },
   }), env, ctx);
   assert.equal(started.status, 202);
   const job = await started.json();
@@ -219,22 +213,22 @@ test('trigger manual requiere token, evita duplicados y permite cancelar', async
   assert.equal(JSON.parse(kv.get('scrape:state')).status, 'running');
 
   const duplicate = await handleRequest(request('/api/scrape', {
-    method: 'POST', body, headers: auth,
+    method: 'POST', body, headers: { 'Content-Type': 'application/json' },
   }), env, ctx);
   assert.equal(duplicate.status, 409);
 
-  const status = await handleRequest(request(`/api/scrape/${job.jobId}`, { headers: auth }), env, ctx);
+  const status = await handleRequest(request(`/api/scrape/${job.jobId}`), env, ctx);
   assert.equal(status.status, 200);
   assert.equal((await status.json()).job.status, 'running');
 
   const cancelled = await handleRequest(request(`/api/scrape/${job.jobId}/cancel`, {
-    method: 'POST', headers: auth,
+    method: 'POST',
   }), env, ctx);
   assert.equal(cancelled.status, 200);
   assert.equal(JSON.parse(kv.get('scrape:state')).status, 'idle');
 });
 
-test('panel admin en /admin', async () => {
+test('panel admin en /admin está abierto sin pedir token', async () => {
   const { env, ctx } = makeEnv();
   const admin = await handleRequest(request('/admin'), env, ctx);
   assert.equal(admin.status, 200);
@@ -242,4 +236,5 @@ test('panel admin en /admin', async () => {
   assert.match(html, /<html/);
   assert.match(html, /Iniciar scrape/);
   assert.match(html, /Cancelar/);
+  assert.doesNotMatch(html, /ADMIN_TOKEN/);
 });

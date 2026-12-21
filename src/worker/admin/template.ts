@@ -37,7 +37,7 @@ export const ADMIN_BODY = `
         </div>
       </div>
       <div class="topbar-right">
-        <span class="topbar-meta" id="topbarAuthText">Sesión sin autenticar</span>
+        <span class="topbar-meta">Acceso libre</span>
         <button type="button" class="btn btn-sm" id="refreshAllBtn">Actualizar</button>
       </div>
     </header>
@@ -81,29 +81,14 @@ export const ADMIN_BODY = `
         <div class="panel">
           <div class="panel-head">
             <div>
-              <h2 class="panel-title">Autenticación y control de scrape</h2>
-              <p class="panel-desc">El scrape nunca corre por cron: requiere verificar <code class="inline-code">ADMIN_TOKEN</code> para iniciar, cancelar o reanudar lotes.</p>
+              <h2 class="panel-title">Control de scrape</h2>
+              <p class="panel-desc">El scrape nunca corre por cron: inicia, cancela o reanuda lotes directamente bajo demanda.</p>
             </div>
-            <button type="button" class="btn btn-sm" id="disconnectBtn" hidden>Cerrar sesión</button>
           </div>
 
-          <div id="adminConfigWarning" class="notice notice-warn" hidden>
-            No hay <code class="inline-code">ADMIN_TOKEN</code> configurado en el servidor. Define <code class="inline-code">ADMIN_TOKEN</code> en <code class="inline-code">.env</code> o <code class="inline-code">.dev.vars</code> y reinicia para habilitar acciones administrativas.
-          </div>
+          <p id="msg" class="notice" role="alert" style="margin-bottom:14px" hidden></p>
 
-          <form id="authForm" class="row-end" style="margin-top:12px" novalidate>
-            <div class="field-group" style="flex:1 1 280px;max-width:420px">
-              <label class="field-label" for="token">Token ADMIN</label>
-              <input class="input mono" id="token" type="password" autocomplete="off" placeholder="Pega el valor de ADMIN_TOKEN">
-            </div>
-            <button type="button" class="btn" id="toggleTokenBtn" aria-label="Mostrar u ocultar token">Mostrar</button>
-            <button type="submit" class="btn btn-primary" id="connect">Conectar</button>
-          </form>
-
-          <p id="msg" class="notice" role="alert" style="margin-top:14px" hidden></p>
-
-          <div id="panel" hidden>
-            <div class="divider"></div>
+          <div id="panel">
             <div class="row-end">
               <div class="field-group">
                 <span class="field-label">Modo de extracción</span>
@@ -349,7 +334,7 @@ export const ADMIN_BODY = `
           <div class="panel-head" style="margin-bottom:10px">
             <div>
               <h3 class="panel-title">Disparar scrape por cURL</h3>
-              <p class="panel-desc">Ejemplo listo para automatización externa con tu <code class="inline-code">ADMIN_TOKEN</code>.</p>
+              <p class="panel-desc">Ejemplo listo para automatización externa directa sin autenticación.</p>
             </div>
             <button type="button" class="btn btn-sm" id="copyCurlBtn">Copiar cURL</button>
           </div>

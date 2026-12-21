@@ -9,7 +9,36 @@ import {
   cancelJob, getJobStatus, listJobs, resumeJob, startJob,
 } from './engine.ts';
 
-const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
+const JSON_HEADERS: Record<string, string> = {
+  'Content-Type': 'application/json; charset=utf-8',
+};
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+};
+
+interface IndexedStub {
+  item: TitleStub;
+  titleNorm: string;
+}
+
+interface IndexCacheEntry {
+  length: number;
+  etag: string;
+  entries: IndexedStub[];
+}
+
+let indexCache: IndexCacheEntry | null = null;
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
 
 function cors(request: Request, env: Env): Record<string, string> {
   const origin = request.headers.get('Origin') ?? '';
@@ -18,27 +47,45 @@ function cors(request: Request, env: Env): Record<string, string> {
     : '*';
   return {
     'Access-Control-Allow-Origin': allowed || 'null',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type, If-None-Match',
     Vary: 'Origin',
   };
 }
 
-function json(data: unknown, request: Request, env: Env, status = 200): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { ...JSON_HEADERS, ...cors(request, env) },
-  });
+function json(
+  data: unknown,
+  request: Request,
+  env: Env,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
+  const body = JSON.stringify(data);
+  const headers: Record<string, string> = {
+    ...JSON_HEADERS,
+    ...SECURITY_HEADERS,
+    ...(status >= 400 ? { 'Cache-Control': 'no-store' } : {}),
+    ...cors(request, env),
+    ...extraHeaders,
+  };
+  if (request.method === 'HEAD') {
+    return new Response(null, { status, headers });
+  }
+  return new Response(body, { status, headers });
 }
 
-function error(message: string, request: Request, env: Env, status = 400): Response {
-  return json({ ok: false, error: message }, request, env, status);
+function error(
+  message: string,
+  request: Request,
+  env: Env,
+  status = 400,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return json({ ok: false, error: message }, request, env, status, extraHeaders);
 }
 
-function isAuthorized(request: Request, env: Env): boolean {
-  const header = request.headers.get('Authorization') ?? '';
-  const expected = `Bearer ${env.ADMIN_TOKEN ?? ''}`;
-  return Boolean(env.ADMIN_TOKEN) && header === expected;
+function methodNotAllowed(allow: string, request: Request, env: Env): Response {
+  return error('Método no permitido.', request, env, 405, { Allow: allow });
 }
 
 function etagFor(value: string): string {
@@ -50,12 +97,28 @@ function etagFor(value: string): string {
   return `"${(hash >>> 0).toString(16)}"`;
 }
 
+/** RFC 9110 §13.1.2 weak ETag comparison (soporta listas separadas por coma, W/ y *). */
+function matchesIfNoneMatch(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const normalizedTarget = etag.replace(/^W\//i, '').trim();
+  for (const part of header.split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token === '*') return true;
+    if (token.replace(/^W\//i, '').trim() === normalizedTarget) return true;
+  }
+  return false;
+}
+
 async function serveCachedJson(
   env: Env,
   request: Request,
   key: string,
   fallbackName: string,
 ): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+  }
   const raw = await env.CATALOG_CACHE.get(key);
   if (!raw) {
     return error(`${fallbackName} no disponible todavía. Ejecuta un scrape primero.`, request, env, 404);
@@ -63,13 +126,16 @@ async function serveCachedJson(
   const etag = etagFor(raw);
   const headers: Record<string, string> = {
     ...JSON_HEADERS,
+    ...SECURITY_HEADERS,
     ETag: etag,
     'Cache-Control': 'public, max-age=300, stale-while-revalidate=86400',
-    'X-Content-Type-Options': 'nosniff',
     ...cors(request, env),
   };
-  if (request.headers.get('If-None-Match') === etag) {
+  if (matchesIfNoneMatch(request.headers.get('If-None-Match'), etag)) {
     return new Response(null, { status: 304, headers });
+  }
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: 200, headers });
   }
   return new Response(raw, { status: 200, headers });
 }
@@ -78,36 +144,91 @@ function normalize(text: string): string {
   return text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
-async function getIndex(env: Env): Promise<{ items: TitleStub[] } | null> {
+async function getIndex(env: Env): Promise<IndexedStub[] | null> {
   const cached = await env.CATALOG_CACHE.get(KV_KEYS.index);
   if (!cached) return null;
-  try { return JSON.parse(cached) as { items: TitleStub[] }; } catch { return null; }
+  const etag = etagFor(cached);
+  if (indexCache && indexCache.length === cached.length && indexCache.etag === etag) {
+    return indexCache.entries;
+  }
+  const parsed = safeJsonParse<{ items?: unknown } | null>(cached, null);
+  if (!parsed || !Array.isArray(parsed.items)) return null;
+  const entries: IndexedStub[] = (parsed.items as TitleStub[])
+    .filter((item): item is TitleStub => Boolean(item && typeof item.title === 'string'))
+    .map((item) => ({ item, titleNorm: normalize(item.title) }));
+  indexCache = { length: cached.length, etag, entries };
+  return entries;
 }
 
 async function handleSearch(request: Request, env: Env, url: URL): Promise<Response> {
-  const index = await getIndex(env);
-  if (!index) return error('Índice no disponible todavía.', request, env, 404);
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+  }
+  const entries = await getIndex(env);
+  if (!entries) return error('Índice no disponible todavía.', request, env, 404);
+
+  const rawType = url.searchParams.get('type')?.trim() ?? '';
+  if (rawType && rawType !== 'movie' && rawType !== 'series') {
+    return error('Parámetro "type" inválido. Usa "movie" o "series".', request, env, 400);
+  }
+
+  const rawYear = url.searchParams.get('year')?.trim() ?? '';
+  if (rawYear && !/^\d{4}$/.test(rawYear)) {
+    return error('Parámetro "year" inválido. Debe ser un año de 4 dígitos.', request, env, 400);
+  }
+
+  const rawSort = url.searchParams.get('sort')?.trim() ?? '';
+  if (rawSort && rawSort !== 'title' && rawSort !== 'rating' && rawSort !== 'year') {
+    return error('Parámetro "sort" inválido. Usa "title", "rating" o "year".', request, env, 400);
+  }
+
+  const rawLimit = url.searchParams.get('limit')?.trim() ?? '';
+  let limit = 20;
+  if (rawLimit) {
+    const parsed = Number(rawLimit);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1) {
+      return error('Parámetro "limit" inválido. Debe ser un entero positivo.', request, env, 400);
+    }
+    limit = Math.min(parsed, 100);
+  }
+
+  const rawOffset = url.searchParams.get('offset')?.trim() ?? '';
+  let offset = 0;
+  if (rawOffset) {
+    const parsed = Number(rawOffset);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+      return error('Parámetro "offset" inválido. Debe ser un entero >= 0.', request, env, 400);
+    }
+    offset = parsed;
+  }
 
   const q = normalize(url.searchParams.get('q')?.trim() ?? '');
-  const type = url.searchParams.get('type');
-  const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 20) || 20, 1), 100);
-  const offset = Math.max(Number(url.searchParams.get('offset') ?? 0) || 0, 0);
-  const year = url.searchParams.get('year');
-  const sort = url.searchParams.get('sort') ?? '';
+  const yearNum = rawYear ? Number(rawYear) : null;
 
-  let items = index.items;
-  if (type === 'movie' || type === 'series') items = items.filter((i) => i.type === type);
-  if (year && /^\d{4}$/.test(year)) items = items.filter((i) => i.year === Number(year));
+  let filtered = entries;
+  if (rawType === 'movie' || rawType === 'series') {
+    filtered = filtered.filter((e) => e.item.type === rawType);
+  }
+  if (yearNum !== null) {
+    filtered = filtered.filter((e) => e.item.year === yearNum);
+  }
+
+  let items: TitleStub[];
   if (q) {
-    items = items
-      .map((item) => ({ item, score: normalize(item.title).indexOf(q) }))
+    items = filtered
+      .map((entry) => ({ item: entry.item, score: entry.titleNorm.indexOf(q) }))
       .filter(({ score }) => score >= 0)
       .sort((a, b) => a.score - b.score || a.item.title.localeCompare(b.item.title, 'es'))
       .map(({ item }) => item);
-  } else if (sort === 'rating') {
-    items = [...items].sort((a, b) => (b.rating ?? -1) - (a.rating ?? -1) || a.title.localeCompare(b.title, 'es'));
-  } else if (sort === 'year') {
-    items = [...items].sort((a, b) => (b.year ?? 0) - (a.year ?? 0) || a.title.localeCompare(b.title, 'es'));
+  } else {
+    items = filtered.map((e) => e.item);
+    if (rawSort === 'rating') {
+      items = [...items].sort((a, b) => (b.rating ?? -1) - (a.rating ?? -1) || a.title.localeCompare(b.title, 'es'));
+    } else if (rawSort === 'year') {
+      items = [...items].sort((a, b) => (b.year ?? 0) - (a.year ?? 0) || a.title.localeCompare(b.title, 'es'));
+    } else if (rawSort === 'title') {
+      items = [...items].sort((a, b) => a.title.localeCompare(b.title, 'es'));
+    }
   }
 
   return json({
@@ -116,7 +237,9 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
     offset,
     limit,
     items: items.slice(offset, offset + limit),
-  }, request, env);
+  }, request, env, 200, {
+    'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
+  });
 }
 
 function jobView(job: NonNullable<Awaited<ReturnType<typeof getJobStatus>>>) {
@@ -144,47 +267,72 @@ function jobView(job: NonNullable<Awaited<ReturnType<typeof getJobStatus>>>) {
     },
     errors: job.errors,
     finished: job.finished === 1,
-    meta: job.meta ? JSON.parse(job.meta) : null,
+    meta: safeJsonParse<unknown>(job.meta, null),
   };
 }
 
-/** Requiere ADMIN_TOKEN para todo lo que dispare o cancele trabajo. */
+/** Endpoints de control de scrape (acceso libre, sin token requerido). */
 async function handleAdmin(
   request: Request,
   env: Env,
   ctx: ExecutionContext,
   url: URL,
 ): Promise<Response> {
-  if (!isAuthorized(request, env)) {
-    return error('No autorizado. Envía Authorization: Bearer <ADMIN_TOKEN>.', request, env, 401);
-  }
-
+  const noStore = { 'Cache-Control': 'no-store' };
   const parts = url.pathname.split('/').filter(Boolean);
   const method = request.method;
+  const isRead = method === 'GET' || method === 'HEAD';
 
-  // GET /api/admin/verify -> valida token
-  if (parts.length === 3 && parts[1] === 'admin' && parts[2] === 'verify' && method === 'GET') {
-    return json({ ok: true, authenticated: true }, request, env);
+  // GET /api/admin/verify -> compatibilidad (acceso libre)
+  if (parts.length === 3 && parts[1] === 'admin' && parts[2] === 'verify') {
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+    return json({ ok: true, authenticated: true, openAccess: true }, request, env, 200, noStore);
   }
 
-  // GET /api/scrape -> historial de jobs recientes
-  if (parts.length === 2 && parts[1] === 'scrape' && method === 'GET') {
-    const jobs = await listJobs(env, 20);
-    return json({ ok: true, jobs: jobs.map(jobView) }, request, env);
-  }
+  // GET/POST /api/scrape -> historial de jobs o crear job manual
+  if (parts.length === 2 && parts[1] === 'scrape') {
+    if (isRead) {
+      const jobs = await listJobs(env, 20);
+      return json({ ok: true, jobs: jobs.map(jobView) }, request, env, 200, noStore);
+    }
+    if (method !== 'POST') {
+      return methodNotAllowed('GET, HEAD, POST, OPTIONS', request, env);
+    }
 
-  // POST /api/scrape -> crea job manual
-  if (parts.length === 2 && parts[1] === 'scrape' && method === 'POST') {
-    let body: { mode?: string; pageLimit?: number } = {};
-    try { body = (await request.json()) as typeof body; } catch { /* body opcional */ }
+    let body: { mode?: unknown; pageLimit?: unknown } = {};
+    const rawBody = (await request.text()).trim();
+    if (rawBody) {
+      try {
+        const parsed = JSON.parse(rawBody);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return error('El cuerpo JSON debe ser un objeto.', request, env, 400, noStore);
+        }
+        body = parsed as { mode?: unknown; pageLimit?: unknown };
+      } catch {
+        return error('Cuerpo JSON inválido.', request, env, 400, noStore);
+      }
+    }
+
+    if (body.mode !== undefined && body.mode !== 'full' && body.mode !== 'lite') {
+      return error('Modo inválido. Usa "full" o "lite".', request, env, 400, noStore);
+    }
     const mode = body.mode === 'lite' ? 'lite' : 'full';
-    const rawLimit = Number(body.pageLimit ?? 0);
-    const pageLimit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 1000) : 0;
 
-    const stateRaw = await env.CATALOG_CACHE.get(KV_KEYS.state);
-    const state = stateRaw ? JSON.parse(stateRaw) as { status?: string; activeJobId?: string } : {};
+    let pageLimit = 0;
+    if (body.pageLimit !== undefined && body.pageLimit !== null && body.pageLimit !== '') {
+      const rawLimit = Number(body.pageLimit);
+      if (!Number.isFinite(rawLimit) || rawLimit < 0) {
+        return error('Parámetro "pageLimit" inválido.', request, env, 400, noStore);
+      }
+      pageLimit = rawLimit > 0 ? Math.min(Math.floor(rawLimit), 1000) : 0;
+    }
+
+    const state = safeJsonParse<{ status?: string; activeJobId?: string }>(
+      await env.CATALOG_CACHE.get(KV_KEYS.state),
+      {},
+    );
     if (state.status === 'running') {
-      return error(`Ya hay un scrape activo (${state.activeJobId ?? 'desconocido'}).`, request, env, 409);
+      return error(`Ya hay un scrape activo (${state.activeJobId ?? 'desconocido'}).`, request, env, 409, noStore);
     }
 
     try {
@@ -197,80 +345,101 @@ async function handleAdmin(
         status: 'running',
         statusUrl: `/api/scrape/${job.jobId}`,
         note: 'El scrape NO corre por cron: avanza por pasos manuales encadenados.',
-      }, request, env, 202);
+      }, request, env, 202, noStore);
     } catch (failure) {
       await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'idle', activeJobId: null }));
-      return error(`No se pudo iniciar el job: ${String(failure)}`, request, env, 500);
+      return error(`No se pudo iniciar el job: ${String(failure)}`, request, env, 500, noStore);
     }
   }
 
   // GET /api/scrape/:id -> estado del job en D1
-  if (parts.length === 3 && parts[1] === 'scrape' && method === 'GET') {
+  if (parts.length === 3 && parts[1] === 'scrape') {
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
     const job = await getJobStatus(env, parts[2]!);
-    if (!job) return error('Job no encontrado.', request, env, 404);
-    return json({ ok: true, job: jobView(job) }, request, env);
+    if (!job) return error('Job no encontrado.', request, env, 404, noStore);
+    return json({ ok: true, job: jobView(job) }, request, env, 200, noStore);
   }
 
   // POST /api/scrape/:id/cancel -> cancelación manual
-  if (parts.length === 4 && parts[3] === 'cancel' && method === 'POST') {
+  if (parts.length === 4 && parts[1] === 'scrape' && parts[3] === 'cancel') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS', request, env);
     const cancelled = await cancelJob(env, parts[2]!);
-    if (!cancelled) return error('Job no encontrado.', request, env, 404);
-    return json({ ok: true, jobId: parts[2], status: 'cancelled' }, request, env);
+    if (!cancelled) return error('Job no encontrado.', request, env, 404, noStore);
+    return json({ ok: true, jobId: parts[2], status: 'cancelled' }, request, env, 200, noStore);
   }
 
   // POST /api/scrape/:id/resume -> reanudar job cancelado/fallido/detenido
-  if (parts.length === 4 && parts[3] === 'resume' && method === 'POST') {
+  if (parts.length === 4 && parts[1] === 'scrape' && parts[3] === 'resume') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS', request, env);
+    const state = safeJsonParse<{ status?: string; activeJobId?: string }>(
+      await env.CATALOG_CACHE.get(KV_KEYS.state),
+      {},
+    );
+    if (state.status === 'running' && state.activeJobId && state.activeJobId !== parts[2]) {
+      return error(`Ya hay otro scrape activo (${state.activeJobId}).`, request, env, 409, noStore);
+    }
     const resumed = await resumeJob(env, request, ctx, parts[2]!);
-    if (!resumed) return error('Job no encontrado o ya finalizado.', request, env, 404);
-    return json({ ok: true, jobId: parts[2], status: 'running' }, request, env);
+    if (!resumed) return error('Job no encontrado o ya finalizado.', request, env, 404, noStore);
+    return json({ ok: true, jobId: parts[2], status: 'running' }, request, env, 200, noStore);
   }
 
-  return error('Ruta no reconocida.', request, env, 404);
+  return error('Ruta no reconocida.', request, env, 404, noStore);
 }
 
 /** Paso interno: lo llama el propio Worker mediante ctx.waitUntil(). */
 async function handleStep(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store' };
+  if (request.method !== 'POST') {
+    return methodNotAllowed('POST, OPTIONS', request, env);
+  }
   const token = request.headers.get('X-Internal-Token') ?? '';
-  if (!token) return error('Token interno requerido.', request, env, 401);
+  if (!token) return error('Token interno requerido.', request, env, 401, noStore);
 
   let body: { jobId?: string } = {};
   try { body = (await request.json()) as typeof body; } catch { /* inválido */ }
-  if (!body.jobId) return error('jobId requerido.', request, env, 400);
+  if (!body.jobId) return error('jobId requerido.', request, env, 400, noStore);
 
   const { runStep } = await import('./engine.ts');
   await runStep(env, request, ctx, body.jobId, token);
-  return json({ ok: true, advanced: body.jobId }, request, env);
+  return json({ ok: true, advanced: body.jobId }, request, env, 200, noStore);
 }
 
-/** Router principal. */
-export async function handleRequest(
+async function routeRequest(
   request: Request,
   env: Env,
   ctx: ExecutionContext,
 ): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
+  const method = request.method;
+  const isRead = method === 'GET' || method === 'HEAD';
 
-  if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: cors(request, env) });
+  if (method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...cors(request, env) } });
   }
 
   if (path === '/favicon.ico') {
-    return new Response(null, { status: 204 });
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+    return new Response(null, { status: 204, headers: SECURITY_HEADERS });
   }
 
-  if (path === '/admin' || (path === '/' && (request.headers.get('Accept') ?? '').includes('text/html'))) {
-    return new Response(ADMIN_HTML, {
-      status: 200,
-      headers: { 'Content-Type': 'text/html; charset=utf-8', ...cors(request, env) },
-    });
+  if (path === '/admin' || (path === '/' && isRead && (request.headers.get('Accept') ?? '').includes('text/html'))) {
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+    const headers: Record<string, string> = {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      ...SECURITY_HEADERS,
+      ...cors(request, env),
+    };
+    return new Response(method === 'HEAD' ? null : ADMIN_HTML, { status: 200, headers });
   }
 
   if (path === '/' || path === '/health') {
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
     return json({
       ok: true,
       service: 'Pivote · Pelisplushd Catalog API',
-      version: '1.1.0',
+      version: '1.2.0',
       mode: 'on-demand',
       storage: 'D1 + KV (free plan)',
       endpoints: [
@@ -285,6 +454,7 @@ export async function handleRequest(
   }
 
   if (path === '/api/status') {
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
     const [lastRun, state, manifest, meta] = await Promise.all([
       env.CATALOG_CACHE.get(KV_KEYS.lastRun),
       env.CATALOG_CACHE.get(KV_KEYS.state),
@@ -293,18 +463,24 @@ export async function handleRequest(
     ]);
     return json({
       ok: true,
-      adminConfigured: Boolean(env.ADMIN_TOKEN),
-      state: state ? JSON.parse(state) : { status: 'idle' },
-      lastRun: lastRun ? JSON.parse(lastRun) : null,
-      manifest: manifest ? JSON.parse(manifest) : null,
-      meta: meta ? JSON.parse(meta) : null,
-    }, request, env);
+      openAccess: true,
+      authRequired: false,
+      state: safeJsonParse(state, { status: 'idle' }),
+      lastRun: safeJsonParse(lastRun, null),
+      manifest: safeJsonParse(manifest, null),
+      meta: safeJsonParse(meta, null),
+    }, request, env, 200, { 'Cache-Control': 'no-store' });
   }
 
   if (path === '/api/meta') {
-    const meta = await env.CATALOG_CACHE.get(KV_KEYS.meta);
-    if (!meta) return error('Catálogo no generado todavía.', request, env, 404);
-    return json(JSON.parse(meta), request, env);
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+    const raw = await env.CATALOG_CACHE.get(KV_KEYS.meta);
+    if (!raw) return error('Catálogo no generado todavía.', request, env, 404);
+    const parsed = safeJsonParse<unknown>(raw, null);
+    if (!parsed) return error('Metadatos de catálogo corruptos.', request, env, 500);
+    return json(parsed, request, env, 200, {
+      'Cache-Control': 'public, max-age=120, stale-while-revalidate=600',
+    });
   }
 
   if (path === '/api/search') return handleSearch(request, env, url);
@@ -323,6 +499,7 @@ export async function handleRequest(
   }
 
   if (path.startsWith('/api/file/')) {
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
     const name = path.slice('/api/file/'.length);
     const allowed: Record<string, string> = {
       'catalog.json': KV_KEYS.catalog,
@@ -338,12 +515,13 @@ export async function handleRequest(
 
   const titleMatch = /^\/api\/title\/(movie|series)\/([^/]+)$/.exec(path);
   if (titleMatch) {
+    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
     let slug = titleMatch[2]!;
     try { slug = decodeURIComponent(slug); } catch { /* se usa tal cual */ }
     return serveCachedJson(env, request, `title:${titleMatch[1]}:${slug}`, 'Título');
   }
 
-  if (path === '/api/scrape/step' && request.method === 'POST') {
+  if (path === '/api/scrape/step') {
     return handleStep(request, env, ctx);
   }
 
@@ -352,4 +530,18 @@ export async function handleRequest(
   }
 
   return error('Endpoint no encontrado.', request, env, 404);
+}
+
+/** Router principal con protección global frente a errores no controlados. */
+export async function handleRequest(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  try {
+    return await routeRequest(request, env, ctx);
+  } catch (err) {
+    console.error('[api] unhandled error:', err);
+    return error('Error interno del servidor.', request, env, 500);
+  }
 }

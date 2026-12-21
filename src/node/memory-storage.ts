@@ -417,6 +417,23 @@ export function createMemoryStorage(): MemoryStorage {
           return makeResult([]);
         }
 
+        if (/^DELETE FROM discovered$/i.test(normalized)) {
+          discovered.clear();
+          return makeResult([]);
+        }
+
+        if (/^DELETE FROM titles$/i.test(normalized)) {
+          titles.clear();
+          return makeResult([]);
+        }
+
+        if (/^DELETE FROM episodes$/i.test(normalized)) {
+          episodes.clear();
+          episodeKeys.clear();
+          nextEpisodeId = 1;
+          return makeResult([]);
+        }
+
         return makeResult([]);
       },
 

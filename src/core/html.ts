@@ -1,4 +1,4 @@
-/** Utilidades HTML mínimas y sin dependencias (rápidas en Workers). */
+/** Utilidades HTML mínimas, tolerantes y sin dependencias (rápidas en Workers y Node). */
 
 const NAMED: Record<string, string> = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–',
@@ -22,6 +22,11 @@ const NAMED: Record<string, string> = {
   oelig: 'œ', OElig: 'Œ',
 };
 
+const VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+  'param', 'source', 'track', 'wbr',
+]);
+
 /** Decodifica entidades HTML nombradas y numéricas. */
 export function decodeEntities(input: string): string {
   if (!input || input.indexOf('&') === -1) return input;
@@ -38,78 +43,129 @@ export function decodeEntities(input: string): string {
   });
 }
 
-/** Convierte un fragmento HTML en texto limpio. Conserva saltos de párrafo. */
+/** Convierte un fragmento HTML en texto limpio. Conserva saltos de párrafo y elimina scripts/estilos. */
 export function htmlToText(fragment: string): string {
+  if (!fragment) return '';
   return decodeEntities(
     fragment
+      .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
       .replace(/<br\s*\/?>(?:\s*<br\s*\/?>)*/gi, '\n')
       .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
       .replace(/<[^>]+>/g, ''),
   )
     .replace(/\u00a0/g, ' ')
     .replace(/[ \t]+/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
 /** Texto en una línea (para títulos y etiquetas). */
 export function text1(fragment: string): string {
+  if (!fragment) return '';
   return htmlToText(fragment).replace(/\s+/g, ' ').trim();
 }
 
 /** Extrae el valor de un atributo del tag de apertura que coincida. */
 export function attr(tag: string, name: string): string | null {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?:^|[\\s<])${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
   const m = re.exec(tag);
   if (!m) return null;
   return decodeEntities(m[1] ?? m[2] ?? m[3] ?? '');
 }
 
-/** Escapa un nombre de clase para usarlo como token completo (no prefijo). */
-function classToken(className: string): string {
-  return `(?<=["\\s])${className}(?=\\s|")`;
+/** Encuentra el índice de cierre balanceado para un elemento HTML que empieza justo después de su tag de apertura. */
+function findBalancedClose(html: string, tagName: string, contentStart: number): { end: number; next: number } | null {
+  if (VOID_TAGS.has(tagName.toLowerCase())) {
+    return { end: contentStart, next: contentStart };
+  }
+  const tagRe = new RegExp(`<(\\/)?${tagName}\\b[^>]*>`, 'gi');
+  tagRe.lastIndex = contentStart;
+  let depth = 1;
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(html))) {
+    const isClose = Boolean(match[1]);
+    const isSelfClosing = !isClose && /\/\s*>$/.test(match[0]);
+    if (isSelfClosing) continue;
+    depth += isClose ? -1 : 1;
+    if (depth === 0) {
+      return { end: match.index, next: tagRe.lastIndex };
+    }
+  }
+  return null;
 }
 
-/** Obtiene el contenido del primer elemento con ese class exacto. */
+function hasClassToken(tag: string, className: string): boolean {
+  const cls = attr(tag, 'class');
+  if (!cls) return false;
+  const tokens = cls.trim().split(/\s+/);
+  return tokens.includes(className);
+}
+
+/** Obtiene el contenido del primer elemento con ese class exacto (soporta anidación y comillas simples/dobles). */
 export function firstByClass(html: string, className: string): string | null {
-  const token = classToken(className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const re = new RegExp(
-    `<([a-z]+)([^>]*class="${token}[^"]*"[^>]*)>([\\s\\S]*?)<\\/\\1>`,
-    'i',
-  );
-  const m = re.exec(html);
-  return m ? m[3]! : null;
+  if (!html || !className) return null;
+  const escaped = className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const openRe = new RegExp(`<([a-z][a-z0-9-]*)\\b[^>]*\\bclass\\s*=\\s*(?:"[^"]*\\b${escaped}\\b[^"]*"|'[^']*\\b${escaped}\\b[^']*')[^>]*>`, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = openRe.exec(html))) {
+    const openTag = m[0];
+    if (!hasClassToken(openTag, className)) continue;
+    const tagName = m[1]!;
+    const contentStart = m.index + openTag.length;
+    const closed = findBalancedClose(html, tagName, contentStart);
+    if (closed) return html.slice(contentStart, closed.end);
+  }
+  return null;
 }
 
-/** Extrae todos los elementos con un class dado, devolviendo [tagAbierto, contenido]. */
+/** Extrae todos los elementos con un class dado (con balanceo de tags), devolviendo [tagAbierto, contenido]. */
 export function allByClass(html: string, className: string): Array<[string, string]> {
-  const token = classToken(className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const re = new RegExp(
-    `<([a-z]+)([^>]*class="${token}[^"]*"[^>]*)>([\\s\\S]*?)<\\/\\1>`,
-    'gi',
-  );
+  if (!html || !className) return [];
+  const escaped = className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const openRe = new RegExp(`<([a-z][a-z0-9-]*)\\b[^>]*\\bclass\\s*=\\s*(?:"[^"]*\\b${escaped}\\b[^"]*"|'[^']*\\b${escaped}\\b[^']*')[^>]*>`, 'gi');
   const out: Array<[string, string]> = [];
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) out.push([`<${m[1]}${m[2]}>`, m[3]!]);
+  while ((m = openRe.exec(html))) {
+    const openTag = m[0];
+    if (!hasClassToken(openTag, className)) continue;
+    const tagName = m[1]!;
+    const contentStart = m.index + openTag.length;
+    const closed = findBalancedClose(html, tagName, contentStart);
+    if (!closed) continue;
+    out.push([openTag, html.slice(contentStart, closed.end)]);
+    openRe.lastIndex = closed.next;
+  }
   return out;
 }
 
-/** Extrae el valor de un <meta> por property/name. */
+/** Extrae el valor de un <meta> por property/name/itemprop independientemente del orden de atributos o comillas. */
 export function metaContent(html: string, key: string): string | null {
-  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(
-    `<meta\\s+(?:property|name|itemprop)="${escaped}"\\s+content="([^"]*)"`,
-    'i',
-  );
-  const m = re.exec(html);
-  return m ? decodeEntities(m[1]) : null;
+  if (!html || !key) return null;
+  const target = key.toLowerCase();
+  const re = /<meta\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    const tag = m[0];
+    const id = (attr(tag, 'property') ?? attr(tag, 'name') ?? attr(tag, 'itemprop') ?? '').toLowerCase();
+    if (id === target) {
+      const content = attr(tag, 'content');
+      if (content !== null) return content;
+    }
+  }
+  return null;
 }
 
 /** Normaliza una URL relativa contra el origen. */
-export function absoluteUrl(value: string | null | undefined, origin: string): string | null {
+export function absoluteUrl(value: string | null | undefined, origin = 'https://pelisplushd.bz'): string | null {
   if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed || /^javascript:/i.test(trimmed)) return null;
   try {
-    return new URL(value, origin).toString();
+    return new URL(trimmed, origin).toString();
   } catch {
     return null;
   }

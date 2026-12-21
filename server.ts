@@ -1,12 +1,14 @@
 /**
  * Node.js HTTP server adapter for the Cloudflare Worker catalog API.
- * Runs the existing handleRequest() on 0.0.0.0:3000 with in-memory D1 + KV storage
- * and optionally loads the repository's real HTML fixtures on boot for immediate exploration.
+ * Runs the existing handleRequest() on 0.0.0.0:3000 with in-memory D1 + KV storage,
+ * request body size limits, automatic gzip compression, and optional fixture seeding on boot.
  */
 
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { handleRequest } from './src/worker/api.ts';
 import type { Env } from './src/worker/env.ts';
@@ -14,6 +16,47 @@ import { publishCatalog } from './src/worker/engine.ts';
 import { parseDetail, parseEpisodePayload, parseListPage } from './src/core/parse.ts';
 import { buildCatalog, type CatalogEntry } from './src/core/normalize.ts';
 import { createExecutionContext, createMemoryStorage } from './src/node/memory-storage.ts';
+
+const gzipAsync = promisify(zlib.gzip);
+const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const GZIP_MIN_BYTES = 2048;
+
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  const value = Array.isArray(header) ? header.join(',') : (header ?? '');
+  if (!value) return false;
+  for (const part of value.split(',')) {
+    const [encodingRaw, ...params] = part.split(';');
+    const encoding = (encodingRaw ?? '').trim().toLowerCase();
+    if (encoding !== 'gzip') continue;
+    const qParam = params.map((p) => p.trim()).find((p) => p.toLowerCase().startsWith('q='));
+    if (qParam) {
+      const q = Number(qParam.slice(2));
+      if (Number.isFinite(q) && q === 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isCompressibleType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const ct = contentType.toLowerCase();
+  return (
+    ct.includes('application/json') ||
+    ct.includes('text/html') ||
+    ct.includes('text/plain') ||
+    ct.includes('application/x-ndjson')
+  );
+}
+
+function appendVary(existing: string | null, token: string): string {
+  if (!existing) return token;
+  const parts = existing.split(',').map((p) => p.trim()).filter(Boolean);
+  if (!parts.some((p) => p.toLowerCase() === token.toLowerCase())) {
+    parts.push(token);
+  }
+  return parts.join(', ');
+}
 
 function loadEnvFile(filePath: string): void {
   if (!fs.existsSync(filePath)) return;
@@ -135,8 +178,25 @@ export function createAppServer(options?: {
       let body: Uint8Array | undefined;
       if (method !== 'GET' && method !== 'HEAD') {
         const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let tooLarge = false;
         for await (const chunk of req) {
-          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+          totalBytes += buf.length;
+          if (totalBytes > MAX_BODY_BYTES) {
+            tooLarge = true;
+            break;
+          }
+          chunks.push(buf);
+        }
+        if (tooLarge) {
+          res.statusCode = 413;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(JSON.stringify({ ok: false, error: 'Cuerpo demasiado grande (máximo 1 MiB).' }));
+          req.resume();
+          return;
         }
         if (chunks.length > 0) {
           body = new Uint8Array(Buffer.concat(chunks));
@@ -163,13 +223,30 @@ export function createAppServer(options?: {
       }
 
       const buffer = Buffer.from(await response.arrayBuffer());
+      const shouldGzip =
+        buffer.length >= GZIP_MIN_BYTES &&
+        !response.headers.get('Content-Encoding') &&
+        isCompressibleType(response.headers.get('Content-Type')) &&
+        acceptsGzip(req.headers['accept-encoding']);
+
+      if (shouldGzip) {
+        const compressed = await gzipAsync(buffer, { level: 6 });
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', appendVary(response.headers.get('Vary'), 'Accept-Encoding'));
+        res.setHeader('Content-Length', String(compressed.length));
+        res.end(compressed);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(buffer.length));
       res.end(buffer);
     } catch (err) {
       console.error('[server] unhandled error:', err);
       if (!res.headersSent) {
         res.statusCode = 500;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.end(JSON.stringify({ ok: false, error: 'Internal server error' }));
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.end(JSON.stringify({ ok: false, error: 'Error interno del servidor.' }));
       } else {
         res.end();
       }

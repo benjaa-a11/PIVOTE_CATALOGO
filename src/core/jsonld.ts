@@ -11,17 +11,40 @@ export function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function hasType(node: JsonObject, targets: readonly string[]): boolean {
+  const type = node['@type'];
+  if (typeof type === 'string') return targets.includes(type);
+  if (Array.isArray(type)) {
+    return type.some((t) => typeof t === 'string' && targets.includes(t));
+  }
+  return false;
+}
+
+function tryParseJsonLd(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Fallback: limpia caracteres de control crudos y comas colgantes frecuentes en HTML real
+    try {
+      const cleaned = trimmed
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, ' ')
+        .replace(/,\s*([}\]])/g, '$1');
+      return JSON.parse(cleaned);
+    } catch {
+      return null;
+    }
+  }
+}
+
 /** Devuelve todos los nodos @graph (o el documento raíz si no hay grafo). */
 export function extractGraph(html: string): JsonObject[] {
-  const blocks = [...html.matchAll(/<script\s+type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/gi)];
+  const blocks = [...html.matchAll(/<script\b[^>]*type\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json')[^>]*>([\s\S]*?)<\/script>/gi)];
   const nodes: JsonObject[] = [];
   for (const block of blocks) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(block[1]);
-    } catch {
-      continue;
-    }
+    const parsed = tryParseJsonLd(block[1] ?? '');
+    if (!parsed) continue;
     if (Array.isArray(parsed)) nodes.push(...asObjects(parsed));
     else if (isObject(parsed)) {
       if (Array.isArray(parsed['@graph'])) nodes.push(...asObjects(parsed['@graph']));
@@ -35,16 +58,15 @@ export function extractGraph(html: string): JsonObject[] {
 export function findMainEntity(html: string): JsonObject | null {
   const graph = extractGraph(html);
   return (
-    graph.find((node) => {
-      const type = node['@type'];
-      return type === 'Movie' || type === 'TVSeries' || type === 'VideoObject';
-    }) ?? null
+    graph.find((node) => hasType(node, ['Movie', 'TVSeries']))
+    ?? graph.find((node) => hasType(node, ['VideoObject']))
+    ?? null
   );
 }
 
-/** Devuelve todos los nodes de un tipo (ItemList, FAQPage...). */
+/** Devuelve todos los nodos de un tipo (ItemList, FAQPage...). */
 export function findByType(html: string, type: string): JsonObject[] {
-  return extractGraph(html).filter((node) => node['@type'] === type);
+  return extractGraph(html).filter((node) => hasType(node, [type]));
 }
 
 export function strings(value: unknown): string[] {

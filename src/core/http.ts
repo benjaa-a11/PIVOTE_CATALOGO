@@ -1,4 +1,4 @@
-/** Cliente HTTP educado: concurrencia acotada, reintentos y backoff. */
+/** Cliente HTTP educado: concurrencia acotada, reintentos, Retry-After (segundos o fecha) y backoff. */
 
 import {
   DEFAULT_CONCURRENCY,
@@ -6,6 +6,8 @@ import {
   RETRY_BASE_MS,
   USER_AGENT,
 } from './config.ts';
+
+const MAX_RETRY_WAIT_MS = 15_000;
 
 export interface RequestOptions {
   retries?: number;
@@ -27,6 +29,21 @@ export class HttpError extends Error {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryAfterMs(header: string | null): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(seconds * 1000, MAX_RETRY_WAIT_MS);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(delta, MAX_RETRY_WAIT_MS);
+  }
+  return null;
 }
 
 /** Ejecuta tareas con un máximo de concurrencia, preservando el orden de salida. */
@@ -52,7 +69,7 @@ export async function mapLimit<T, R>(
   return results;
 }
 
-/** GET con reintentos en 429/5xx y backoff exponencial + jitter. */
+/** GET con reintentos en 408/425/429/5xx y backoff exponencial + jitter. */
 export async function fetchText(url: string, options: RequestOptions = {}): Promise<string> {
   const retries = options.retries ?? FETCH_RETRIES;
   const timeoutMs = options.timeoutMs ?? 20_000;
@@ -72,20 +89,22 @@ export async function fetchText(url: string, options: RequestOptions = {}): Prom
         redirect: 'follow',
       });
       if (response.ok) return await response.text();
-      const retryable = response.status === 429 || response.status >= 500;
+      const retryable = response.status === 408
+        || response.status === 425
+        || response.status === 429
+        || response.status >= 500;
       const error = new HttpError(`HTTP ${response.status} al obtener ${url}`, response.status, url);
       if (!retryable || attempt === retries) throw error;
       lastError = error;
-      const retryAfter = Number(response.headers.get('Retry-After'));
-      const wait = Number.isFinite(retryAfter) && retryAfter > 0
-        ? retryAfter * 1000
-        : RETRY_BASE_MS * 2 ** attempt + Math.random() * 150;
+      const retryWait = parseRetryAfterMs(response.headers.get('Retry-After'));
+      const wait = retryWait ?? Math.min(RETRY_BASE_MS * 2 ** attempt + Math.random() * 150, MAX_RETRY_WAIT_MS);
       await sleep(wait);
     } catch (error) {
       if (error instanceof HttpError) throw error;
       lastError = error;
       if (attempt === retries) break;
-      await sleep(RETRY_BASE_MS * 2 ** attempt + Math.random() * 150);
+      const wait = Math.min(RETRY_BASE_MS * 2 ** attempt + Math.random() * 150, MAX_RETRY_WAIT_MS);
+      await sleep(wait);
     }
   }
   throw lastError instanceof Error
