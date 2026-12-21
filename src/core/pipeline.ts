@@ -228,7 +228,11 @@ export async function enrichBatch(
           }
         });
       }
-      return { listing, detail, episodes };
+      return {
+        listing,
+        detail,
+        episodes: episodes ? Object.fromEntries(episodes) : undefined,
+      };
     } catch (error) {
       errors++;
       console.error(`ficha ${listing.url}:`, error);

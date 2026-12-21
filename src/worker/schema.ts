@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   processed_episodes INTEGER NOT NULL DEFAULT 0,
   errors INTEGER NOT NULL DEFAULT 0,
   finished INTEGER NOT NULL DEFAULT 0,
+  page_limit INTEGER NOT NULL DEFAULT 0,
   meta TEXT
 );
 
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS titles (
   key TEXT PRIMARY KEY,
   type TEXT NOT NULL,
   slug TEXT NOT NULL,
+  url TEXT NOT NULL DEFAULT '',
   title TEXT NOT NULL,
   title_norm TEXT NOT NULL,
   year INTEGER,

@@ -6,7 +6,7 @@ import type { Env } from './env.ts';
 import { ADMIN_HTML } from './admin.ts';
 import type { TitleStub } from '../core/types.ts';
 import {
-  cancelJob, getJobStatus, resumeJob, startJob,
+  cancelJob, getJobStatus, listJobs, resumeJob, startJob,
 } from './engine.ts';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
@@ -93,6 +93,7 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
   const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 20) || 20, 1), 100);
   const offset = Math.max(Number(url.searchParams.get('offset') ?? 0) || 0, 0);
   const year = url.searchParams.get('year');
+  const sort = url.searchParams.get('sort') ?? '';
 
   let items = index.items;
   if (type === 'movie' || type === 'series') items = items.filter((i) => i.type === type);
@@ -103,6 +104,10 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
       .filter(({ score }) => score >= 0)
       .sort((a, b) => a.score - b.score || a.item.title.localeCompare(b.item.title, 'es'))
       .map(({ item }) => item);
+  } else if (sort === 'rating') {
+    items = [...items].sort((a, b) => (b.rating ?? -1) - (a.rating ?? -1) || a.title.localeCompare(b.title, 'es'));
+  } else if (sort === 'year') {
+    items = [...items].sort((a, b) => (b.year ?? 0) - (a.year ?? 0) || a.title.localeCompare(b.title, 'es'));
   }
 
   return json({
@@ -120,8 +125,15 @@ function jobView(job: NonNullable<Awaited<ReturnType<typeof getJobStatus>>>) {
     mode: job.mode,
     phase: job.phase,
     status: job.finished === 1 ? (job.phase === 'done' ? 'complete' : job.phase) : 'running',
+    pageLimit: job.page_limit ?? 0,
     startedAt: job.started_at,
     updatedAt: job.updated_at,
+    pages: {
+      movie: Math.max(0, job.movie_page - 1),
+      maxMovie: job.max_movie_pages,
+      series: Math.max(0, job.series_page - 1),
+      maxSeries: job.max_series_pages,
+    },
     discovered: {
       movies: job.discovered_movie,
       series: job.discovered_series,
@@ -150,11 +162,24 @@ async function handleAdmin(
   const parts = url.pathname.split('/').filter(Boolean);
   const method = request.method;
 
+  // GET /api/admin/verify -> valida token
+  if (parts.length === 3 && parts[1] === 'admin' && parts[2] === 'verify' && method === 'GET') {
+    return json({ ok: true, authenticated: true }, request, env);
+  }
+
+  // GET /api/scrape -> historial de jobs recientes
+  if (parts.length === 2 && parts[1] === 'scrape' && method === 'GET') {
+    const jobs = await listJobs(env, 20);
+    return json({ ok: true, jobs: jobs.map(jobView) }, request, env);
+  }
+
   // POST /api/scrape -> crea job manual
-  if (parts.length === 2 && method === 'POST') {
-    let body: { mode?: string } = {};
+  if (parts.length === 2 && parts[1] === 'scrape' && method === 'POST') {
+    let body: { mode?: string; pageLimit?: number } = {};
     try { body = (await request.json()) as typeof body; } catch { /* body opcional */ }
     const mode = body.mode === 'lite' ? 'lite' : 'full';
+    const rawLimit = Number(body.pageLimit ?? 0);
+    const pageLimit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 1000) : 0;
 
     const stateRaw = await env.CATALOG_CACHE.get(KV_KEYS.state);
     const state = stateRaw ? JSON.parse(stateRaw) as { status?: string; activeJobId?: string } : {};
@@ -163,11 +188,12 @@ async function handleAdmin(
     }
 
     try {
-      const job = await startJob(env, request, ctx, mode);
+      const job = await startJob(env, request, ctx, mode, pageLimit);
       return json({
         ok: true,
         jobId: job.jobId,
         mode,
+        pageLimit,
         status: 'running',
         statusUrl: `/api/scrape/${job.jobId}`,
         note: 'El scrape NO corre por cron: avanza por pasos manuales encadenados.',
@@ -179,7 +205,7 @@ async function handleAdmin(
   }
 
   // GET /api/scrape/:id -> estado del job en D1
-  if (parts.length === 3 && method === 'GET') {
+  if (parts.length === 3 && parts[1] === 'scrape' && method === 'GET') {
     const job = await getJobStatus(env, parts[2]!);
     if (!job) return error('Job no encontrado.', request, env, 404);
     return json({ ok: true, job: jobView(job) }, request, env);
@@ -229,7 +255,11 @@ export async function handleRequest(
     return new Response(null, { status: 204, headers: cors(request, env) });
   }
 
-  if (path === '/admin') {
+  if (path === '/favicon.ico') {
+    return new Response(null, { status: 204 });
+  }
+
+  if (path === '/admin' || (path === '/' && (request.headers.get('Accept') ?? '').includes('text/html'))) {
     return new Response(ADMIN_HTML, {
       status: 200,
       headers: { 'Content-Type': 'text/html; charset=utf-8', ...cors(request, env) },
@@ -263,6 +293,7 @@ export async function handleRequest(
     ]);
     return json({
       ok: true,
+      adminConfigured: Boolean(env.ADMIN_TOKEN),
       state: state ? JSON.parse(state) : { status: 'idle' },
       lastRun: lastRun ? JSON.parse(lastRun) : null,
       manifest: manifest ? JSON.parse(manifest) : null,
@@ -316,7 +347,7 @@ export async function handleRequest(
     return handleStep(request, env, ctx);
   }
 
-  if (path === '/api/scrape' || path.startsWith('/api/scrape/')) {
+  if (path === '/api/admin/verify' || path === '/api/scrape' || path.startsWith('/api/scrape/')) {
     return handleAdmin(request, env, ctx, url);
   }
 

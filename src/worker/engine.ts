@@ -8,7 +8,7 @@ import type { D1Database, ExecutionContext } from '@cloudflare/workers-types';
 import { LIST_ENDPOINTS, SOURCE_ORIGIN } from '../core/config.ts';
 import { normalizeSearch } from '../core/html.ts';
 import { fetchJson, fetchText } from '../core/http.ts';
-import { makeTitle, serializeArtifacts } from '../core/normalize.ts';
+import { makeTitle, serializeArtifacts, sortTitles } from '../core/normalize.ts';
 import { parseDetail, parseEpisodePayload, parseListPage } from '../core/parse.ts';
 import type { ListingItem } from '../core/parse.ts';
 import type {
@@ -43,6 +43,7 @@ export interface JobRow {
   processed_episodes: number;
   errors: number;
   finished: number;
+  page_limit?: number;
   meta?: string | null;
 }
 
@@ -75,7 +76,7 @@ interface PendingEpisodeRow {
 const UPDATABLE = new Set([
   'phase', 'updated_at', 'max_movie_pages', 'max_series_pages', 'movie_page',
   'series_page', 'discovered_movie', 'discovered_series', 'title_cursor',
-  'processed_titles', 'processed_episodes', 'errors', 'finished', 'meta',
+  'processed_titles', 'processed_episodes', 'errors', 'finished', 'page_limit', 'meta',
   'run_token',
 ]);
 
@@ -125,15 +126,20 @@ export async function startJob(
   request: Request,
   ctx: ExecutionContext,
   mode: 'full' | 'lite',
+  pageLimit = 0,
 ): Promise<{ jobId: string; runToken: string }> {
   await ensureSchema(env.CATALOG_DB);
   const jobId = `scrape-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
   const runToken = crypto.randomUUID();
   const now = new Date().toISOString();
+  const safeLimit = Number.isFinite(pageLimit) && pageLimit > 0 ? Math.floor(pageLimit) : 0;
   await env.CATALOG_DB.prepare(
     `INSERT INTO jobs (id, mode, phase, run_token, started_at, updated_at)
      VALUES (?, ?, 'discover', ?, ?, ?)`,
   ).bind(jobId, mode, runToken, now, now).run();
+  if (safeLimit > 0) {
+    await updateJob(env.CATALOG_DB, jobId, { page_limit: safeLimit });
+  }
   await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'running', activeJobId: jobId }));
   scheduleStep(env, request, ctx, jobId, runToken);
   return { jobId, runToken };
@@ -142,9 +148,28 @@ export async function startJob(
 export async function cancelJob(env: Env, jobId: string): Promise<boolean> {
   const job = await readJob(env.CATALOG_DB, jobId);
   if (!job) return false;
-  await updateJob(env.CATALOG_DB, jobId, { phase: 'cancelled', finished: 1 });
+  await updateJob(env.CATALOG_DB, jobId, {
+    phase: 'cancelled',
+    finished: 1,
+    updated_at: new Date().toISOString(),
+  });
   await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'idle', activeJobId: null }));
   return true;
+}
+
+function inferResumePhase(job: JobRow): Phase {
+  if (job.phase !== 'error' && job.phase !== 'cancelled') return job.phase;
+  if (
+    job.max_movie_pages === 0
+    || job.movie_page <= job.max_movie_pages
+    || job.series_page <= job.max_series_pages
+  ) {
+    return 'discover';
+  }
+  if (job.processed_titles < (job.discovered_movie + job.discovered_series)) {
+    return 'enrichTitles';
+  }
+  return job.mode === 'full' ? 'enrichEpisodes' : 'assemble';
 }
 
 export async function resumeJob(
@@ -154,17 +179,31 @@ export async function resumeJob(
   jobId: string,
 ): Promise<boolean> {
   const job = await readJob(env.CATALOG_DB, jobId);
-  if (!job || job.finished === 1) return false;
-  const phase = job.phase === 'error' || job.phase === 'cancelled' ? 'discover' : job.phase;
+  if (!job || job.phase === 'done') return false;
+  const phase = inferResumePhase(job);
   const nextToken = crypto.randomUUID();
-  await updateJob(env.CATALOG_DB, jobId, { phase, run_token: nextToken, errors: job.errors });
+  await updateJob(env.CATALOG_DB, jobId, {
+    phase,
+    finished: 0,
+    run_token: nextToken,
+    updated_at: new Date().toISOString(),
+  });
   await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'running', activeJobId: jobId }));
   scheduleStep(env, request, ctx, jobId, nextToken);
   return true;
 }
 
 export async function getJobStatus(env: Env, jobId: string): Promise<JobRow | null> {
+  await ensureSchema(env.CATALOG_DB);
   return await readJob(env.CATALOG_DB, jobId);
+}
+
+export async function listJobs(env: Env, limit = 20): Promise<JobRow[]> {
+  await ensureSchema(env.CATALOG_DB);
+  const res = await env.CATALOG_DB.prepare(
+    'SELECT * FROM jobs ORDER BY started_at DESC LIMIT ?',
+  ).bind(limit).all<JobRow>();
+  return res.results ?? [];
 }
 
 /** Ejecuta exactamente una unidad de trabajo y encadena la siguiente. */
@@ -256,13 +295,17 @@ async function discoverStep(
     const movie = parseListPage(movieHtml, LIST_ENDPOINTS.movie);
     const series = parseListPage(seriesHtml, LIST_ENDPOINTS.series);
     const inserted = await insertDiscovered(env.CATALOG_DB, [...movie.items, ...series.items]);
+    const cap = job.page_limit && job.page_limit > 0 ? job.page_limit : 0;
+    const maxMoviePages = cap ? Math.min(movie.maxPage, cap) : movie.maxPage;
+    const maxSeriesPages = cap ? Math.min(series.maxPage, cap) : series.maxPage;
     await updateJob(env.CATALOG_DB, job.id, {
-      max_movie_pages: movie.maxPage,
-      max_series_pages: series.maxPage,
+      max_movie_pages: maxMoviePages,
+      max_series_pages: maxSeriesPages,
       discovered_movie: movie.items.length,
       discovered_series: series.items.length,
       updated_at: new Date().toISOString(),
     });
+    void inserted;
     scheduleStep(env, request, ctx, job.id, job.run_token);
     return;
   }
@@ -335,10 +378,10 @@ async function enrichTitlesStep(
       const title: Title = makeTitle({ listing: listingFromRow(row), detail }, scrapedAt);
       statements.push(env.CATALOG_DB.prepare(
         `INSERT OR REPLACE INTO titles
-          (key, type, slug, title, title_norm, year, rating, poster, has_synopsis, server_count, data)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (key, type, slug, url, title, title_norm, year, rating, poster, has_synopsis, server_count, data)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
-        discoveredKey(title.type, title.slug), title.type, title.slug, title.title,
+        discoveredKey(title.type, title.slug), title.type, title.slug, title.url, title.title,
         normalizeSearch(title.title), title.year, title.rating.value, title.images.poster,
         title.synopsis ? 1 : 0, title.servers.length, JSON.stringify(title),
       ));
@@ -431,14 +474,92 @@ async function enrichEpisodesStep(
 }
 
 interface TitleJsonRow { type: TitleType; slug: string; data: string }
+interface EnrichedEpisodeRow { title_key: string; season: number; number: number; data: string }
+
+/** Publica catálogo, artefactos, fichas individuales, manifiesto y meta en KV. */
+export async function publishCatalog(
+  env: Env,
+  catalog: Catalog,
+  runInfo?: { jobId: string; mode: 'full' | 'lite' },
+): Promise<CatalogManifest> {
+  const artifacts = serializeArtifacts(catalog);
+  const encoder = new TextEncoder();
+  const files: ManifestFile[] = [];
+  for (const [key, value] of Object.entries(artifacts)) {
+    const encoded = encoder.encode(value);
+    const digest = await crypto.subtle.digest('SHA-256', encoded);
+    files.push({
+      key,
+      bytes: encoded.length,
+      sha256: [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join(''),
+    });
+    await env.CATALOG_CACHE.put(key, value);
+  }
+
+  const all = [...catalog.movies, ...catalog.series];
+  for (const title of all) {
+    await env.CATALOG_CACHE.put(`title:${title.type}:${title.slug}`, JSON.stringify(title));
+  }
+
+  const manifest: CatalogManifest = {
+    schema: catalog.meta.schema,
+    generatedAt: catalog.meta.finishedAt ?? catalog.meta.generatedAt,
+    source: catalog.meta.source,
+    files,
+  };
+  await env.CATALOG_CACHE.put(KV_KEYS.manifest, JSON.stringify(manifest));
+  await env.CATALOG_CACHE.put(KV_KEYS.meta, JSON.stringify(catalog.meta));
+
+  if (runInfo) {
+    await env.CATALOG_CACHE.put(KV_KEYS.lastRun, JSON.stringify({
+      jobId: runInfo.jobId,
+      status: 'complete',
+      mode: runInfo.mode,
+      meta: catalog.meta,
+      finishedAt: catalog.meta.finishedAt,
+    }));
+  }
+
+  return manifest;
+}
 
 async function assembleStep(env: Env, job: JobRow): Promise<void> {
-  const rows = await env.CATALOG_DB.prepare(
-    'SELECT type, slug, data FROM titles ORDER BY type, slug',
-  ).all<TitleJsonRow>();
+  const [rows, episodeRows] = await Promise.all([
+    env.CATALOG_DB.prepare('SELECT type, slug, data FROM titles ORDER BY type, slug').all<TitleJsonRow>(),
+    env.CATALOG_DB.prepare(
+      'SELECT title_key, season, number, data FROM episodes WHERE fetched = 1',
+    ).all<EnrichedEpisodeRow>(),
+  ]);
+
+  const enrichedByKey = new Map<string, Episode>();
+  for (const row of episodeRows.results) {
+    try {
+      const parsed = JSON.parse(row.data) as Episode;
+      enrichedByKey.set(`${row.title_key}:${row.season}x${row.number}`, parsed);
+    } catch { /* ignore corrupted row */ }
+  }
+
   const titles = rows.results
-    .map((r) => { try { return JSON.parse(r.data) as Title; } catch { return null; } })
+    .map((r) => {
+      try {
+        const title = JSON.parse(r.data) as Title;
+        if (title.type === 'series' && title.seasons.length > 0 && enrichedByKey.size > 0) {
+          const tKey = discoveredKey(title.type, title.slug);
+          title.seasons = title.seasons.map((season) => ({
+            number: season.number,
+            episodes: season.episodes.map((ep) =>
+              enrichedByKey.get(`${tKey}:${ep.season}x${ep.number}`) ?? ep,
+            ),
+          }));
+        }
+        return title;
+      } catch {
+        return null;
+      }
+    })
     .filter((t): t is Title => t !== null);
+
+  sortTitles(titles);
 
   const movies = titles.filter((t) => t.type === 'movie');
   const series = titles.filter((t) => t.type === 'series');
@@ -470,42 +591,9 @@ async function assembleStep(env: Env, job: JobRow): Promise<void> {
   };
 
   const catalog: Catalog = { meta, movies, series };
-  const artifacts = serializeArtifacts(catalog);
-  const encoder = new TextEncoder();
-  const files: ManifestFile[] = [];
-  for (const [key, value] of Object.entries(artifacts)) {
-    const digest = await crypto.subtle.digest('SHA-256', encoder.encode(value));
-    files.push({
-      key,
-      bytes: encoder.encode(value).length,
-      sha256: [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join(''),
-    });
-    await env.CATALOG_CACHE.put(key, value);
-  }
-
-  // Ficha individual por título (KV key: title:<type>:<slug>).
-  for (const title of all) {
-    await env.CATALOG_CACHE.put('title:' + title.type + ':' + title.slug, JSON.stringify(title));
-  }
-
-  const manifest: CatalogManifest = {
-    schema: meta.schema,
-    generatedAt: meta.finishedAt ?? meta.generatedAt,
-    source: meta.source,
-    files,
-  };
-  await env.CATALOG_CACHE.put(KV_KEYS.manifest, JSON.stringify(manifest));
-
-  await env.CATALOG_CACHE.put(KV_KEYS.meta, JSON.stringify(meta));
-  await env.CATALOG_CACHE.put(KV_KEYS.lastRun, JSON.stringify({
-    jobId: job.id,
-    status: 'complete',
-    mode: job.mode,
-    meta,
-    finishedAt: meta.finishedAt,
-  }));
+  await publishCatalog(env, catalog, { jobId: job.id, mode: job.mode });
   await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'idle', activeJobId: null }));
   await updateJob(env.CATALOG_DB, job.id, {
-    phase: 'done', finished: 1, meta: JSON.stringify(meta), updated_at: new Date().toISOString(),
+    phase: 'done', finished: 1, meta: JSON.stringify(meta), updated_at: now,
   });
 }

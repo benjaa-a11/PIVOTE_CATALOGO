@@ -6,11 +6,15 @@
   "description": "Extractor profesional y API de catálogo de Pelisplushd para Cloudflare Workers",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test test",
+    "build": "tsc --noEmit",
+    "lint": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
     "smoke": "node scripts/smoke.mjs",
     "scrape": "node scripts/scrape.mjs",
     "validate": "node scripts/validate.mjs",
-    "dev": "wrangler dev",
+    "dev": "node server.ts",
+    "start": "node server.ts",
+    "dev:worker": "wrangler dev",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {

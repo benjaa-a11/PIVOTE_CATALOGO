@@ -11,7 +11,7 @@ import type { DetailData, EpisodePayload, ListingItem } from './parse.ts';
 export interface CatalogEntry {
   listing: ListingItem | null;
   detail: DetailData;
-  episodes?: Map<string, EpisodePayload>;
+  episodes?: Map<string, EpisodePayload> | Record<string, EpisodePayload>;
 }
 
 function numericId(detail: DetailData): number {
@@ -23,10 +23,20 @@ function episodeKey(season: number, number: number): string {
   return `${season}x${number}`;
 }
 
+function lookupEpisode(
+  episodes: CatalogEntry['episodes'],
+  season: number,
+  number: number,
+): EpisodePayload | undefined {
+  if (!episodes) return undefined;
+  const key = episodeKey(season, number);
+  if (episodes instanceof Map) return episodes.get(key);
+  return episodes[key];
+}
+
 /** Fusiona las tres fuentes (listado, ficha y episodios) en un título canónico. */
 export function makeTitle(entry: CatalogEntry, scrapedAt: string): Title {
   const { listing, detail } = entry;
-  const episodes = entry.episodes ?? new Map<string, EpisodePayload>();
   const rating = detail.rating.value === null && listing?.ratingValue != null
     ? {
       value: listing.ratingValue,
@@ -38,7 +48,7 @@ export function makeTitle(entry: CatalogEntry, scrapedAt: string): Title {
 
   const seasons = detail.seasons.map((season) => {
     const mapped: Episode[] = season.episodes.map((ep) => {
-      const extra = episodes.get(episodeKey(ep.season, ep.number));
+      const extra = lookupEpisode(entry.episodes, ep.season, ep.number);
       if (!extra) return ep;
       return {
         ...ep,
