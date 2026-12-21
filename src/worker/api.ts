@@ -3,6 +3,7 @@
 import type { ExecutionContext } from '@cloudflare/workers-types';
 import { KV_KEYS } from './env.ts';
 import type { Env } from './env.ts';
+import { ADMIN_HTML } from './admin.ts';
 import type { TitleStub } from '../core/types.ts';
 import {
   cancelJob, getJobStatus, resumeJob, startJob,
@@ -228,6 +229,13 @@ export async function handleRequest(
     return new Response(null, { status: 204, headers: cors(request, env) });
   }
 
+  if (path === '/admin') {
+    return new Response(ADMIN_HTML, {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', ...cors(request, env) },
+    });
+  }
+
   if (path === '/' || path === '/health') {
     return json({
       ok: true,
@@ -239,6 +247,7 @@ export async function handleRequest(
         'GET /api/meta', 'GET /api/status', 'GET /api/search?q=', 'GET /api/index',
         'GET /api/catalog', 'GET /api/catalog/movies', 'GET /api/catalog/series',
         'GET /api/title/:type/:slug', 'GET /api/file/:name',
+        'GET /admin',
         'POST /api/scrape', 'GET /api/scrape/:id', 'POST /api/scrape/:id/cancel',
         'POST /api/scrape/:id/resume',
       ],

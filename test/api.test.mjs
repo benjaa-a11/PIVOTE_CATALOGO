@@ -233,3 +233,13 @@ test('trigger manual requiere token, evita duplicados y permite cancelar', async
   assert.equal(cancelled.status, 200);
   assert.equal(JSON.parse(kv.get('scrape:state')).status, 'idle');
 });
+
+test('panel admin en /admin', async () => {
+  const { env, ctx } = makeEnv();
+  const admin = await handleRequest(request('/admin'), env, ctx);
+  assert.equal(admin.status, 200);
+  const html = await admin.text();
+  assert.match(html, /<html/);
+  assert.match(html, /Iniciar scrape/);
+  assert.match(html, /Cancelar/);
+});

@@ -140,6 +140,7 @@ Base: `https://<tu-worker>.<tu-subdominio>.workers.dev`
 | Método | Ruta | Descripción |
 |---|---|---|
 | GET | `/`, `/health` | Info del servicio y lista de endpoints. |
+| GET | `/admin` | **Panel admin HTML** (token, lanzar scrape, ver/cancelar job). |
 | GET | `/api/meta` | `meta` del catálogo actual. |
 | GET | `/api/status` | Estado del job, último run y meta. |
 | GET | `/api/search?q=&type=&year=&limit=&offset=` | Búsqueda sobre el índice ligero. |
@@ -156,6 +157,18 @@ Base: `https://<tu-worker>.<tu-subdominio>.workers.dev`
 
 Todas las respuestas de archivos usan `ETag`, `Cache-Control` y devuelven `304` con
 `If-None-Match`. CORS se abre por defecto; define `ALLOWED_ORIGIN` para restringirlo.
+
+### Panel admin (`/admin`)
+
+Página HTML autocontenida (sin CDN) que permite:
+
+1. Introducir el `ADMIN_TOKEN` (solo se usa para llamadas autenticadas).
+2. Elegir `full` o `lite` y pulsar **Iniciar scrape** (`POST /api/scrape`).
+3. Ver el estado del job en D1 (fase, descubiertos, procesados, errores) con polling cada 2 s.
+4. **Cancelar** el job en curso o **Reanudar** si está detenido o falló.
+
+El scrape sigue siendo manual: el worker encadena los pasos con `ctx.waitUntil()` y el
+encabezado interno `X-Internal-Token`, por lo que no hay cron ni ejecución automática.
 
 ### Disparar un scrape (manual)
 
