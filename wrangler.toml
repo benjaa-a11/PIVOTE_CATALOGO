@@ -17,7 +17,7 @@ bucket_name = "pivote-catalog"
 
 [[kv_namespaces]]
 binding = "CATALOG_CACHE"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "bf8268a71a6547b8a49af261883593ce"
 
 [[workflows]]
 name = "pivote-catalog-scrape"
