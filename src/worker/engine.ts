@@ -4,7 +4,7 @@
  * encadena la siguiente con ctx.waitUntil(). El scrape sigue siendo manual.
  */
 
-import type { D1Database, ExecutionContext } from '@cloudflare/workers-types';
+import type { D1Database, D1PreparedStatement, ExecutionContext } from '@cloudflare/workers-types';
 import { LIST_ENDPOINTS, SOURCE_ORIGIN } from '../core/config.ts';
 import { normalizeSearch } from '../core/html.ts';
 import { fetchJson, fetchText, mapLimit } from '../core/http.ts';
@@ -98,6 +98,14 @@ async function updateJob(
   const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
   const values = entries.map(([, value]) => value ?? null);
   await db.prepare(`UPDATE jobs SET ${assignments} WHERE id = ?`).bind(...values, jobId).run();
+}
+
+const D1_BATCH_CHUNK = 50;
+
+async function batchExec(db: D1Database, statements: D1PreparedStatement[]): Promise<void> {
+  for (let i = 0; i < statements.length; i += D1_BATCH_CHUNK) {
+    await db.batch(statements.slice(i, i + D1_BATCH_CHUNK));
+  }
 }
 
 function scheduleStep(
@@ -291,7 +299,7 @@ async function insertDiscovered(
     discoveredKey(item.type, item.slug), item.type, item.slug, item.url, item.title,
     item.year, item.poster, item.ratingValue, item.ratingRaw,
   ));
-  await db.batch(statements);
+  await batchExec(db, statements);
   return deduped.length;
 }
 
@@ -449,7 +457,7 @@ async function enrichTitlesStep(
     }
   }
 
-  if (statements.length) await env.CATALOG_DB.batch(statements);
+  if (statements.length) await batchExec(env.CATALOG_DB, statements);
   const lastKey = rows.results[rows.results.length - 1]!.key;
   await updateJob(env.CATALOG_DB, job.id, {
     title_cursor: lastKey,
@@ -512,7 +520,7 @@ async function enrichEpisodesStep(
     }
   });
 
-  if (statements.length) await env.CATALOG_DB.batch(statements);
+  if (statements.length) await batchExec(env.CATALOG_DB, statements);
   await updateJob(env.CATALOG_DB, job.id, {
     processed_episodes: job.processed_episodes + rows.results.length,
     errors: job.errors + errors,

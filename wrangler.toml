@@ -1,5 +1,5 @@
 # Pivote · Catálogo Pelisplushd (plan gratuito)
-# El scrape NUNCA corre por cron: solo tras POST /api/scrape con ADMIN_TOKEN.
+# El scrape NUNCA corre por cron: solo bajo demanda tras POST /api/scrape.
 
 name = "catalogo"
 main = "src/index.ts"
@@ -19,6 +19,4 @@ id = "bf8268a71a6547b8a49af261883593ce"
 [vars]
 ALLOWED_ORIGIN = ""
 
-# Sin R2, sin Workflows y sin [triggers] cron: todo corre bajo demanda.
-# Secreto obligatorio:
-#   npx wrangler secret put ADMIN_TOKEN
+# Sin R2, sin Workflows y sin [triggers] cron: todo corre bajo demanda y sin token.

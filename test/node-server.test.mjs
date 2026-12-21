@@ -453,3 +453,39 @@ test('batch engine clears stale staging tables on startJob and runs discover -> 
   assert.equal(publishedSeries.seasons[0].episodes[0].servers[0].url, 'https://embed.example/s1e1');
 });
 
+test('ensureSchema uses D1-safe single-line batch statements and ignores duplicate column errors', async () => {
+  const { ensureSchema, SCHEMA_SQL, SCHEMA_STATEMENTS } = await import('../src/worker/schema.ts');
+  // Every line in SCHEMA_SQL must be a complete statement (Cloudflare D1 exec() splits by newline)
+  for (const line of SCHEMA_SQL.split('\n')) {
+    assert.ok(line.trim().endsWith(';'), `incomplete SQL line: ${line}`);
+  }
+  assert.equal(SCHEMA_STATEMENTS.length, 7);
+
+  const executed = [];
+  const fakeD1 = {
+    exec() {
+      throw new Error('ensureSchema must use db.batch(prepare(...)) instead of db.exec()');
+    },
+    prepare(sql) {
+      return {
+        sql,
+        async run() {
+          executed.push(sql);
+          if (/^ALTER TABLE/i.test(sql)) {
+            throw new Error('D1_ERROR: duplicate column name: page_limit: SQLITE_ERROR');
+          }
+          return { success: true };
+        },
+      };
+    },
+    async batch(stmts) {
+      for (const s of stmts) await s.run();
+      return [];
+    },
+  };
+
+  await assert.doesNotReject(() => ensureSchema(fakeD1));
+  assert.equal(executed.length, SCHEMA_STATEMENTS.length + 2);
+});
+
+
