@@ -181,6 +181,9 @@ export function createMemoryStorage(): MemoryStorage {
         if (/^SELECT \* FROM jobs WHERE id = \?/i.test(normalized)) {
           const found = jobs.get(String(bound[0]));
           row = found ? { ...found } : null;
+        } else if (/^SELECT data FROM titles WHERE key = \?/i.test(normalized)) {
+          const found = titles.get(String(bound[0]));
+          row = found ? { data: found.data } : null;
         } else if (/COUNT\(\*\) AS count, SUM\(server_count\) AS servers FROM episodes/i.test(normalized)) {
           let servers = 0;
           for (const ep of episodes.values()) servers += ep.server_count || 0;
@@ -408,6 +411,13 @@ export function createMemoryStorage(): MemoryStorage {
             ep.fetched = 1;
             ep.server_count = Number(server_count ?? 0);
           }
+          return makeResult([]);
+        }
+
+        if (/^UPDATE titles SET data = \? WHERE key = \?/i.test(normalized)) {
+          const [data, key] = bound;
+          const found = titles.get(String(key));
+          if (found) found.data = String(data);
           return makeResult([]);
         }
 

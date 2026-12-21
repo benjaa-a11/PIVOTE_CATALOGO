@@ -59,10 +59,10 @@ export const ADMIN_SCRIPT = `
       data: null,
       tab: 'structured'
     },
-    lastApiJson: ''
+    lastApiJson: '',
+    drivingJobId: null
   };
 
-  var pollTimer = null;
   var searchTimer = null;
 
   function el(id) { return document.getElementById(id); }
@@ -182,8 +182,7 @@ export const ADMIN_SCRIPT = `
         if (state.view === 'artifacts') renderArtifacts();
         if (data && data.state && data.state.activeJobId && !state.jobId) {
           state.jobId = data.state.activeJobId;
-          pollCurrentJob();
-          startPolling();
+          pollCurrentJob(true);
         }
       })
       .catch(function() {
@@ -236,21 +235,58 @@ export const ADMIN_SCRIPT = `
   el('modeFullBtn').addEventListener('click', function() { setMode('full'); });
   el('modeLiteBtn').addEventListener('click', function() { setMode('lite'); });
 
-  /* ---- Control de jobs ---- */
-  function startPolling() {
-    stopPolling();
-    pollTimer = setInterval(function() {
-      if (state.jobId) {
-        pollCurrentJob();
-      }
-    }, 2000);
+  /* ---- Motor de pasos cliente (sin self-fetch en Cloudflare Workers) ---- */
+  function stopDriver() {
+    state.drivingJobId = null;
   }
 
-  function stopPolling() {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
+  function fmtDuration(startIso, endIso) {
+    if (!startIso) return '0 s';
+    var start = new Date(startIso).getTime();
+    var end = endIso ? new Date(endIso).getTime() : Date.now();
+    if (!isFinite(start) || !isFinite(end) || end < start) return '0 s';
+    var sec = Math.round((end - start) / 1000);
+    if (sec < 60) return sec + ' s';
+    var min = Math.floor(sec / 60);
+    var rem = sec % 60;
+    return min + 'm ' + rem + 's';
+  }
+
+  function computeProgress(job) {
+    if (!job) return { pct: 0, label: 'Sin job activo' };
+    if (job.phase === 'done') {
+      var pub = job.meta && job.meta.counts ? fmtNum(job.meta.counts.total) + ' títulos publicados' : 'Catálogo publicado';
+      return { pct: 100, label: 'Completado · ' + pub };
     }
+    if (job.phase === 'cancelled') return { pct: 0, label: 'Cancelado manualmente' };
+    if (job.phase === 'error') return { pct: 0, label: 'Detenido por error' };
+
+    var totalDisc = (job.discovered ? (job.discovered.movies + job.discovered.series) : 0);
+    var maxPages = (job.pages ? (job.pages.maxMovie + job.pages.maxSeries) : 0);
+    var donePages = job.pages
+      ? (Math.min(job.pages.movie, job.pages.maxMovie) + Math.min(job.pages.series, job.pages.maxSeries))
+      : 0;
+
+    if (job.phase === 'discover') {
+      if (maxPages <= 0) return { pct: 8, label: 'Descubriendo listados de películas y series…' };
+      var p = Math.min(25, Math.max(8, Math.round((donePages / maxPages) * 25)));
+      return { pct: p, label: 'Descubriendo listados (' + fmtNum(donePages) + '/' + fmtNum(maxPages) + ' páginas)…' };
+    }
+    if (job.phase === 'enrichTitles') {
+      var proc = job.processed ? job.processed.titles : 0;
+      var span = job.mode === 'lite' ? 65 : 40;
+      var ratio = totalDisc > 0 ? Math.min(1, proc / totalDisc) : 0.2;
+      var pct = Math.min(25 + span, 25 + Math.round(ratio * span));
+      return { pct: pct, label: 'Extrayendo fichas (' + fmtNum(proc) + ' de ' + fmtNum(totalDisc) + ' títulos)…' };
+    }
+    if (job.phase === 'enrichEpisodes') {
+      var eps = job.processed ? job.processed.episodes : 0;
+      return { pct: 80, label: 'Extrayendo servidores de episodios (' + fmtNum(eps) + ' procesados)…' };
+    }
+    if (job.phase === 'assemble') {
+      return { pct: 94, label: 'Ensamblando y publicando artefactos del catálogo…' };
+    }
+    return { pct: 10, label: 'En ejecución…' };
   }
 
   function updatePhaseStepper(job) {
@@ -273,8 +309,10 @@ export const ADMIN_SCRIPT = `
           stepState = 'done';
           label = 'Completado';
         } else if (job.phase === 'error') {
-          stepState = i === 0 ? 'error' : 'pending';
-          label = i === 0 ? 'Detenido' : 'Pendiente';
+          var errIdx = (job.discovered && (job.discovered.movies + job.discovered.series) === 0) ? 0
+            : (job.processed && job.processed.titles === 0 ? 1 : 2);
+          if (i < errIdx) { stepState = 'done'; label = 'Completado'; }
+          else if (i === errIdx) { stepState = 'error'; label = 'Detenido'; }
         } else if (job.phase === 'cancelled') {
           stepState = 'pending';
           label = 'Cancelado';
@@ -299,8 +337,12 @@ export const ADMIN_SCRIPT = `
     updatePhaseStepper(job);
 
     if (!job) {
-      el('jobSummaryLine').textContent = 'Sin job activo seleccionado.';
-      el('job').textContent = 'Sin job.';
+      el('jobSummaryLine').textContent = 'Sin ningún job activo. Elige un modo y pulsa «Iniciar scrape».';
+      el('jobProgressWrap').hidden = true;
+      el('jobMetricsGrid').hidden = true;
+      el('jobFooterMeta').hidden = true;
+      el('jobErrorBanner').hidden = true;
+      el('stepNowBtn').hidden = true;
       el('cancelBtn').hidden = true;
       el('resumeBtn').hidden = true;
       return;
@@ -308,32 +350,119 @@ export const ADMIN_SCRIPT = `
 
     var phaseText = PHASE_LABELS[job.phase] || job.phase;
     var statusText = STATUS_LABELS[job.status] || job.status;
-    el('jobSummaryLine').textContent = job.jobId + ' · ' + statusText + ' (' + phaseText + ')';
+    var stClass = 'state-' + (job.status || 'idle');
+    var scopeText = job.pageLimit ? ('Límite ' + job.pageLimit + ' pág/sección') : 'Catálogo completo';
 
-    var lines = [
-      'jobId:        ' + job.jobId,
-      'estado:       ' + statusText + ' (' + job.status + ')',
-      'modo:         ' + job.mode + (job.pageLimit ? ' · límite ' + job.pageLimit + ' pág/sección' : ' · catálogo completo'),
-      'fase:         ' + phaseText + ' (' + job.phase + ')',
-      'iniciado:     ' + fmtDate(job.startedAt),
-      'actualizado:  ' + fmtDate(job.updatedAt),
-      'descubiertos: ' + fmtNum(job.discovered.movies) + ' películas, ' + fmtNum(job.discovered.series) + ' series',
-      'procesados:   ' + fmtNum(job.processed.titles) + ' títulos, ' + fmtNum(job.processed.episodes) + ' episodios',
-      'errores:      ' + fmtNum(job.errors)
-    ];
-    if (job.pages && (job.pages.maxMovie || job.pages.maxSeries)) {
-      lines.splice(6, 0, 'páginas:      películas ' + job.pages.movie + '/' + job.pages.maxMovie + ' · series ' + job.pages.series + '/' + job.pages.maxSeries);
-    }
-    if (job.meta && job.meta.counts) {
-      lines.push('publicado:    ' + fmtNum(job.meta.counts.total) + ' títulos · ' + fmtNum(job.meta.counts.servers) + ' servidores');
-    }
-    el('job').textContent = lines.join('\\n');
+    el('jobSummaryLine').innerHTML =
+      '<span class="' + stClass + '">' + esc(statusText) + '</span>' +
+      ' · Fase: <strong>' + esc(phaseText) + '</strong>' +
+      ' · Modo <span class="mono">' + esc(job.mode) + '</span>' +
+      ' · ' + esc(scopeText);
 
+    var prog = computeProgress(job);
+    el('jobProgressWrap').hidden = false;
+    el('jobProgressLabel').textContent = prog.label;
+    el('jobProgressPct').textContent = prog.pct + '%';
+    el('jobProgressBar').setAttribute('aria-valuenow', String(prog.pct));
+    var fill = el('jobProgressFill');
+    fill.style.width = prog.pct + '%';
+    fill.setAttribute('data-status', job.status || 'running');
+
+    if (job.lastError) {
+      el('jobErrorBanner').hidden = false;
+      el('jobErrorBanner').textContent = 'Error en ejecución: ' + job.lastError;
+    } else {
+      el('jobErrorBanner').hidden = true;
+    }
+
+    var pMov = job.pages ? Math.min(job.pages.movie, job.pages.maxMovie) : 0;
+    var pSer = job.pages ? Math.min(job.pages.series, job.pages.maxSeries) : 0;
+    var maxMov = job.pages ? job.pages.maxMovie : 0;
+    var maxSer = job.pages ? job.pages.maxSeries : 0;
+    var discMov = job.discovered ? job.discovered.movies : 0;
+    var discSer = job.discovered ? job.discovered.series : 0;
+    var procTit = job.processed ? job.processed.titles : 0;
+    var procEp = job.processed ? job.processed.episodes : 0;
+    var totalDisc = discMov + discSer;
+
+    el('jobMetricsGrid').hidden = false;
+    el('jmPages').textContent = (maxMov || maxSer) ? (fmtNum(pMov + pSer) + ' / ' + fmtNum(maxMov + maxSer)) : 'Iniciando…';
+    el('jmPagesSub').textContent = 'Pel. ' + fmtNum(pMov) + '/' + fmtNum(maxMov) + ' · Ser. ' + fmtNum(pSer) + '/' + fmtNum(maxSer);
+    el('jmDiscovered').textContent = fmtNum(totalDisc);
+    el('jmDiscoveredSub').textContent = fmtNum(discMov) + ' películas · ' + fmtNum(discSer) + ' series';
+    el('jmProcessed').textContent = fmtNum(procTit) + ' títulos';
+    el('jmProcessedSub').textContent = job.mode === 'lite' ? 'Episodios omitidos (lite)' : (fmtNum(procEp) + ' episodios enriquecidos');
+    el('jmDuration').textContent = fmtDuration(job.startedAt, job.finished ? job.updatedAt : null);
+    var errEl = el('jmErrorsSub');
+    errEl.textContent = fmtNum(job.errors || 0) + (job.errors === 1 ? ' error' : ' errores');
+    errEl.style.color = (job.errors > 0) ? 'var(--danger)' : 'var(--ink-secondary)';
+
+    el('jobFooterMeta').hidden = false;
+    el('jmIdLine').textContent = 'ID: ' + job.jobId;
+    el('jmTimeLine').textContent = 'Iniciado ' + fmtDate(job.startedAt) + ' · Actualizado ' + fmtDate(job.updatedAt);
+
+    var isDriving = state.drivingJobId === job.jobId;
+    el('stepNowBtn').hidden = !(job.status === 'running' && !isDriving);
     el('cancelBtn').hidden = job.status !== 'running';
     el('resumeBtn').hidden = !(job.phase === 'cancelled' || job.phase === 'error');
   }
 
-  function pollCurrentJob() {
+  function driveJob(jobId) {
+    if (!jobId || state.drivingJobId === jobId) return;
+    state.drivingJobId = jobId;
+    if (state.activeJob && state.activeJob.jobId === jobId) {
+      el('stepNowBtn').hidden = true;
+    }
+
+    var consecutiveErrors = 0;
+
+    function tick() {
+      if (state.drivingJobId !== jobId) return;
+      api('/api/scrape/' + encodeURIComponent(jobId) + '/step', { method: 'POST' })
+        .then(function(r) {
+          return r.json().then(function(j) {
+            if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+            return j;
+          });
+        })
+        .then(function(j) {
+          if (state.drivingJobId !== jobId) return;
+          consecutiveErrors = 0;
+          if (j && j.job) {
+            renderJobPanel(j.job);
+            if (j.done || j.job.status !== 'running') {
+              stopDriver();
+              loadStatus();
+              loadJobsHistory();
+              if (j.job.phase === 'done') {
+                var total = j.job.meta && j.job.meta.counts ? j.job.meta.counts.total : (j.job.processed ? j.job.processed.titles : 0);
+                showMsg('Scrape completado correctamente (' + fmtNum(total) + ' títulos publicados).', 'ok');
+              } else if (j.job.phase === 'error') {
+                showMsg('El scrape se detuvo: ' + (j.job.lastError || 'error desconocido'), 'error');
+              }
+              return;
+            }
+          }
+          setTimeout(tick, 120);
+        })
+        .catch(function(err) {
+          if (state.drivingJobId !== jobId) return;
+          consecutiveErrors++;
+          if (consecutiveErrors <= 3) {
+            showMsg('Reintentando paso (' + consecutiveErrors + '/3): ' + err.message, 'warn');
+            setTimeout(tick, 900 * consecutiveErrors);
+            return;
+          }
+          stopDriver();
+          showMsg('Paso pausado por error de red: ' + err.message + '. Pulsa «Continuar» para seguir.', 'error');
+          if (state.activeJob) renderJobPanel(state.activeJob);
+        });
+    }
+
+    tick();
+  }
+
+  function pollCurrentJob(autoDrive) {
     if (!state.jobId) return;
     api('/api/scrape/' + encodeURIComponent(state.jobId), { method: 'GET' })
       .then(function(r) {
@@ -345,10 +474,8 @@ export const ADMIN_SCRIPT = `
       .then(function(j) {
         if (!j || !j.job) return;
         renderJobPanel(j.job);
-        if (j.job.status !== 'running') {
-          stopPolling();
-          loadStatus();
-          loadJobsHistory();
+        if (autoDrive && j.job.status === 'running' && !state.drivingJobId) {
+          driveJob(j.job.jobId);
         }
       })
       .catch(function() {});
@@ -363,7 +490,9 @@ export const ADMIN_SCRIPT = `
         if (!state.jobId && state.jobs.length > 0) {
           state.jobId = state.jobs[0].jobId;
           renderJobPanel(state.jobs[0]);
-          if (state.jobs[0].status === 'running') startPolling();
+          if (state.jobs[0].status === 'running' && !state.drivingJobId) {
+            driveJob(state.jobs[0].jobId);
+          }
         }
       })
       .catch(function() {});
@@ -402,7 +531,7 @@ export const ADMIN_SCRIPT = `
     var resumeId = target.getAttribute('data-resume-job');
     if (selectId) {
       state.jobId = selectId;
-      pollCurrentJob();
+      pollCurrentJob(false);
     } else if (resumeId) {
       resumeJobById(resumeId);
     }
@@ -425,11 +554,11 @@ export const ADMIN_SCRIPT = `
       })
       .then(function(j) {
         state.jobId = j.jobId;
-        showMsg('Scrape iniciado: ' + j.jobId, 'ok');
-        pollCurrentJob();
+        if (j.job) renderJobPanel(j.job);
+        showMsg('Scrape iniciado: extrayendo lotes paso a paso…', 'ok');
         loadJobsHistory();
         loadStatus();
-        startPolling();
+        driveJob(j.jobId);
       })
       .catch(function(err) {
         showMsg('Error: ' + err.message, 'error');
@@ -439,8 +568,16 @@ export const ADMIN_SCRIPT = `
       });
   });
 
+  el('stepNowBtn').addEventListener('click', function() {
+    if (state.jobId) {
+      showMsg('Continuando extracción paso a paso…', '');
+      driveJob(state.jobId);
+    }
+  });
+
   el('cancelBtn').addEventListener('click', function() {
     if (!state.jobId) return;
+    stopDriver();
     api('/api/scrape/' + encodeURIComponent(state.jobId) + '/cancel', { method: 'POST' })
       .then(function(r) {
         return r.json().then(function(j) {
@@ -449,9 +586,8 @@ export const ADMIN_SCRIPT = `
         });
       })
       .then(function(j) {
-        stopPolling();
         showMsg('Job cancelado: ' + j.jobId, 'warn');
-        pollCurrentJob();
+        pollCurrentJob(false);
         loadJobsHistory();
         loadStatus();
       })
@@ -470,11 +606,11 @@ export const ADMIN_SCRIPT = `
       })
       .then(function(j) {
         state.jobId = j.jobId;
-        showMsg('Job reanudado: ' + j.jobId, 'ok');
-        pollCurrentJob();
+        if (j.job) renderJobPanel(j.job);
+        showMsg('Job reanudado: continuando extracción…', 'ok');
         loadJobsHistory();
         loadStatus();
-        startPolling();
+        driveJob(j.jobId);
       })
       .catch(function(err) {
         showMsg('Error al reanudar: ' + err.message, 'error');
@@ -836,9 +972,8 @@ export const ADMIN_SCRIPT = `
 
     var origin = window.location.origin;
     el('curlSnippet').textContent =
-      'curl -X POST ' + origin + '/api/scrape \\\\\\n' +
-      '  -H "Content-Type: application/json" \\\\\\n' +
-      '  -d \\'{"mode":"full","pageLimit":2}\\'';
+      'JOB=$(curl -s -X POST ' + origin + '/api/scrape -H "Content-Type: application/json" -d \\'{"mode":"lite","pageLimit":1}\\' | jq -r .jobId)\\n' +
+      'while [ "$(curl -s -X POST ' + origin + '/api/scrape/$JOB/step | jq -r .done)" != "true" ]; do sleep 0.2; done';
   }
 
   function runEndpointTest(path) {

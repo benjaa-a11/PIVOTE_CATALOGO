@@ -1,7 +1,7 @@
 /**
- * Pipeline para el plan gratuito de Cloudflare.
- * No usa R2 ni Workflows: cada invocación hace poco trabajo, guarda en D1 y
- * encadena la siguiente con ctx.waitUntil(). El scrape sigue siendo manual.
+ * Pipeline para Cloudflare Workers (plan gratuito) y Node.js.
+ * Cada llamada a advanceJob() ejecuta exactamente una unidad acotada de trabajo
+ * (sin self-fetch ni cron), persistiendo progreso en D1 y publicando artefactos en KV.
  */
 
 import type { D1Database, D1PreparedStatement, ExecutionContext } from '@cloudflare/workers-types';
@@ -18,14 +18,15 @@ import { SCHEMA_VERSION } from '../core/types.ts';
 import { KV_KEYS, type Env } from './env.ts';
 import { ensureSchema } from './schema.ts';
 
-/** Lotes pequeños: 10 ms de CPU y 50 subrequests por invocación en Free. */
-const LIST_BATCH = 8;
+/** Lotes seguros para límites de Cloudflare Workers Free (50 subrequests por invocación). */
+const LIST_BATCH = 6;
 const TITLE_BATCH = 6;
-const EPISODE_BATCH = 30;
+const EPISODE_BATCH = 15;
 const LIST_CONCURRENCY = 4;
 const TITLE_CONCURRENCY = 4;
 const EPISODE_CONCURRENCY = 5;
 const KV_CONCURRENCY = 6;
+const D1_BATCH_CHUNK = 50;
 
 type Phase = 'discover' | 'enrichTitles' | 'enrichEpisodes' | 'assemble' | 'done' | 'cancelled' | 'error';
 
@@ -63,11 +64,6 @@ interface DiscoveredRow {
   rating_raw: string | null;
 }
 
-interface TitleRow {
-  key: string;
-  data: string;
-}
-
 interface PendingEpisodeRow {
   id: number;
   title_key: string;
@@ -100,46 +96,20 @@ async function updateJob(
   await db.prepare(`UPDATE jobs SET ${assignments} WHERE id = ?`).bind(...values, jobId).run();
 }
 
-const D1_BATCH_CHUNK = 50;
-
 async function batchExec(db: D1Database, statements: D1PreparedStatement[]): Promise<void> {
   for (let i = 0; i < statements.length; i += D1_BATCH_CHUNK) {
     await db.batch(statements.slice(i, i + D1_BATCH_CHUNK));
   }
 }
 
-function scheduleStep(
-  env: Env,
-  request: Request,
-  ctx: ExecutionContext,
-  jobId: string,
-  runToken: string,
-): void {
-  const url = new URL('/api/scrape/step', request.url);
-  ctx.waitUntil(
-    fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Internal-Token': runToken,
-      },
-      body: JSON.stringify({ jobId }),
-    }).then((response) => {
-      if (!response.ok) console.error(`step ${jobId}: HTTP ${response.status}`);
-    }).catch((error) => {
-      console.error(`step ${jobId}:`, error);
-    }),
-  );
-}
-
-/** Crea un job manual y encadena el primer paso. */
+/** Crea un job manual listo para avanzar paso a paso vía POST /api/scrape/:id/step. */
 export async function startJob(
   env: Env,
-  request: Request,
-  ctx: ExecutionContext,
+  _request: Request,
+  _ctx: ExecutionContext,
   mode: 'full' | 'lite',
   pageLimit = 0,
-): Promise<{ jobId: string; runToken: string }> {
+): Promise<{ jobId: string; runToken: string; job: JobRow }> {
   await ensureSchema(env.CATALOG_DB);
   await env.CATALOG_DB.batch([
     env.CATALOG_DB.prepare('DELETE FROM discovered'),
@@ -158,11 +128,32 @@ export async function startJob(
     await updateJob(env.CATALOG_DB, jobId, { page_limit: safeLimit });
   }
   await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'running', activeJobId: jobId }));
-  scheduleStep(env, request, ctx, jobId, runToken);
-  return { jobId, runToken };
+  const created = (await readJob(env.CATALOG_DB, jobId)) ?? {
+    id: jobId,
+    mode,
+    phase: 'discover',
+    run_token: runToken,
+    started_at: now,
+    updated_at: now,
+    max_movie_pages: 0,
+    max_series_pages: 0,
+    movie_page: 2,
+    series_page: 2,
+    discovered_movie: 0,
+    discovered_series: 0,
+    title_cursor: '',
+    processed_titles: 0,
+    processed_episodes: 0,
+    errors: 0,
+    finished: 0,
+    page_limit: safeLimit,
+    meta: null,
+  };
+  return { jobId, runToken, job: created };
 }
 
 export async function cancelJob(env: Env, jobId: string): Promise<boolean> {
+  await ensureSchema(env.CATALOG_DB);
   const job = await readJob(env.CATALOG_DB, jobId);
   if (!job) return false;
   await updateJob(env.CATALOG_DB, jobId, {
@@ -177,7 +168,7 @@ export async function cancelJob(env: Env, jobId: string): Promise<boolean> {
 function inferResumePhase(job: JobRow): Phase {
   if (job.phase !== 'error' && job.phase !== 'cancelled') return job.phase;
   if (
-    job.max_movie_pages === 0
+    (job.max_movie_pages === 0 && job.max_series_pages === 0)
     || job.movie_page <= job.max_movie_pages
     || job.series_page <= job.max_series_pages
   ) {
@@ -191,12 +182,13 @@ function inferResumePhase(job: JobRow): Phase {
 
 export async function resumeJob(
   env: Env,
-  request: Request,
-  ctx: ExecutionContext,
+  _request: Request,
+  _ctx: ExecutionContext,
   jobId: string,
-): Promise<boolean> {
+): Promise<JobRow | null> {
+  await ensureSchema(env.CATALOG_DB);
   const job = await readJob(env.CATALOG_DB, jobId);
-  if (!job || job.phase === 'done') return false;
+  if (!job || job.phase === 'done') return null;
   const phase = inferResumePhase(job);
   const nextToken = crypto.randomUUID();
   await updateJob(env.CATALOG_DB, jobId, {
@@ -206,8 +198,7 @@ export async function resumeJob(
     updated_at: new Date().toISOString(),
   });
   await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'running', activeJobId: jobId }));
-  scheduleStep(env, request, ctx, jobId, nextToken);
-  return true;
+  return await readJob(env.CATALOG_DB, jobId);
 }
 
 export async function getJobStatus(env: Env, jobId: string): Promise<JobRow | null> {
@@ -223,27 +214,23 @@ export async function listJobs(env: Env, limit = 20): Promise<JobRow[]> {
   return res.results ?? [];
 }
 
-/** Ejecuta exactamente una unidad de trabajo y encadena la siguiente. */
-export async function runStep(
-  env: Env,
-  request: Request,
-  ctx: ExecutionContext,
-  jobId: string,
-  runToken: string,
-): Promise<void> {
+/** Ejecuta exactamente una unidad de trabajo del job y devuelve su estado actualizado. */
+export async function advanceJob(env: Env, jobId: string): Promise<JobRow | null> {
+  await ensureSchema(env.CATALOG_DB);
   const job = await readJob(env.CATALOG_DB, jobId);
-  if (!job || job.finished === 1 || job.run_token !== runToken) return;
+  if (!job) return null;
+  if (job.finished === 1) return job;
 
   try {
     switch (job.phase) {
       case 'discover':
-        await discoverStep(env, request, ctx, job);
+        await discoverStep(env, job);
         break;
       case 'enrichTitles':
-        await enrichTitlesStep(env, request, ctx, job);
+        await enrichTitlesStep(env, job);
         break;
       case 'enrichEpisodes':
-        await enrichEpisodesStep(env, request, ctx, job);
+        await enrichEpisodesStep(env, job);
         break;
       case 'assemble':
         await assembleStep(env, job);
@@ -251,15 +238,34 @@ export async function runStep(
       default:
         break;
     }
+    return await readJob(env.CATALOG_DB, jobId);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await updateJob(env.CATALOG_DB, jobId, { phase: 'error', errors: job.errors + 1 });
+    const now = new Date().toISOString();
+    await updateJob(env.CATALOG_DB, jobId, {
+      phase: 'error',
+      finished: 1,
+      errors: job.errors + 1,
+      meta: JSON.stringify({ error: message }),
+      updated_at: now,
+    });
     await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'error', activeJobId: jobId }));
     await env.CATALOG_CACHE.put(KV_KEYS.lastRun, JSON.stringify({
-      jobId, status: 'error', error: message, finishedAt: new Date().toISOString(),
+      jobId, status: 'error', error: message, finishedAt: now,
     }));
-    throw error;
+    return await readJob(env.CATALOG_DB, jobId);
   }
+}
+
+/** Wrapper retrocompatible para tests o invocadores existentes. */
+export async function runStep(
+  env: Env,
+  _request: Request,
+  _ctx: ExecutionContext,
+  jobId: string,
+  _runToken?: string,
+): Promise<JobRow | null> {
+  return await advanceJob(env, jobId);
 }
 
 function discoveredKey(type: TitleType, slug: string): string {
@@ -303,20 +309,17 @@ async function insertDiscovered(
   return deduped.length;
 }
 
-async function discoverStep(
-  env: Env,
-  request: Request,
-  ctx: ExecutionContext,
-  job: JobRow,
-): Promise<void> {
-  // La primera invocación descubre el total de páginas de cada sección.
+async function discoverStep(env: Env, job: JobRow): Promise<void> {
+  // La primera invocación descubre página 1 y el total de páginas de cada sección.
   if (job.max_movie_pages === 0 && job.max_series_pages === 0) {
     const [movieRes, seriesRes] = await Promise.allSettled([
       fetchText(LIST_ENDPOINTS.movie),
       fetchText(LIST_ENDPOINTS.series),
     ]);
     if (movieRes.status === 'rejected' && seriesRes.status === 'rejected') {
-      throw movieRes.reason instanceof Error ? movieRes.reason : new Error(String(movieRes.reason));
+      const mErr = movieRes.reason instanceof Error ? movieRes.reason.message : String(movieRes.reason);
+      const sErr = seriesRes.reason instanceof Error ? seriesRes.reason.message : String(seriesRes.reason);
+      throw new Error(`No se pudo leer el origen (${mErr}; ${sErr})`);
     }
 
     let initErrors = 0;
@@ -326,6 +329,10 @@ async function discoverStep(
     const series = seriesRes.status === 'fulfilled'
       ? parseListPage(seriesRes.value, LIST_ENDPOINTS.series)
       : (initErrors++, console.error('listado series p1:', seriesRes.reason), { items: [] as ListingItem[], maxPage: 0 });
+
+    if (movie.items.length === 0 && series.items.length === 0) {
+      throw new Error('El origen respondió sin tarjetas de películas ni series (posible bloqueo o cambio de plantilla).');
+    }
 
     await insertDiscovered(env.CATALOG_DB, [...movie.items, ...series.items]);
     const cap = job.page_limit && job.page_limit > 0 ? job.page_limit : 0;
@@ -342,7 +349,6 @@ async function discoverStep(
       errors: job.errors + initErrors,
       updated_at: new Date().toISOString(),
     });
-    scheduleStep(env, request, ctx, job.id, job.run_token);
     return;
   }
 
@@ -363,7 +369,6 @@ async function discoverStep(
     await updateJob(env.CATALOG_DB, job.id, {
       phase: 'enrichTitles', updated_at: new Date().toISOString(),
     });
-    scheduleStep(env, request, ctx, job.id, job.run_token);
     return;
   }
 
@@ -384,27 +389,26 @@ async function discoverStep(
   const items = results.flat();
   const insertedCount = await insertDiscovered(env.CATALOG_DB, items);
 
+  const nextMoviePage = type === 'movie' ? end + 1 : job.movie_page;
+  const nextSeriesPage = type === 'series' ? end + 1 : job.series_page;
+  const doneDiscovering = nextMoviePage > job.max_movie_pages && nextSeriesPage > job.max_series_pages;
+
   const patch: Partial<JobRow> = {
     updated_at: new Date().toISOString(),
     errors: job.errors + pageErrors,
+    ...(doneDiscovering ? { phase: 'enrichTitles' } : {}),
   };
   if (type === 'movie') {
-    patch.movie_page = end + 1;
+    patch.movie_page = nextMoviePage;
     patch.discovered_movie = job.discovered_movie + insertedCount;
   } else {
-    patch.series_page = end + 1;
+    patch.series_page = nextSeriesPage;
     patch.discovered_series = job.discovered_series + insertedCount;
   }
   await updateJob(env.CATALOG_DB, job.id, patch);
-  scheduleStep(env, request, ctx, job.id, job.run_token);
 }
 
-async function enrichTitlesStep(
-  env: Env,
-  request: Request,
-  ctx: ExecutionContext,
-  job: JobRow,
-): Promise<void> {
+async function enrichTitlesStep(env: Env, job: JobRow): Promise<void> {
   const rows = await env.CATALOG_DB.prepare(
     `SELECT key, type, slug, url, title, year, poster, rating, rating_raw
      FROM discovered WHERE key > ? ORDER BY key LIMIT ?`,
@@ -415,7 +419,6 @@ async function enrichTitlesStep(
     await updateJob(env.CATALOG_DB, job.id, {
       phase: nextPhase, updated_at: new Date().toISOString(),
     });
-    scheduleStep(env, request, ctx, job.id, job.run_token);
     return;
   }
 
@@ -432,7 +435,7 @@ async function enrichTitlesStep(
     }
   });
 
-  const statements = [];
+  const statements: D1PreparedStatement[] = [];
   for (const title of fetchedTitles) {
     if (!title) continue;
     const key = discoveredKey(title.type, title.slug);
@@ -465,15 +468,9 @@ async function enrichTitlesStep(
     errors: job.errors + failures,
     updated_at: new Date().toISOString(),
   });
-  scheduleStep(env, request, ctx, job.id, job.run_token);
 }
 
-async function enrichEpisodesStep(
-  env: Env,
-  request: Request,
-  ctx: ExecutionContext,
-  job: JobRow,
-): Promise<void> {
+async function enrichEpisodesStep(env: Env, job: JobRow): Promise<void> {
   const rows = await env.CATALOG_DB.prepare(
     `SELECT e.id, e.title_key, e.season, e.number, e.data, t.url
      FROM episodes e JOIN titles t ON t.key = e.title_key
@@ -484,7 +481,6 @@ async function enrichEpisodesStep(
     await updateJob(env.CATALOG_DB, job.id, {
       phase: 'assemble', updated_at: new Date().toISOString(),
     });
-    scheduleStep(env, request, ctx, job.id, job.run_token);
     return;
   }
 
@@ -526,17 +522,22 @@ async function enrichEpisodesStep(
     errors: job.errors + errors,
     updated_at: new Date().toISOString(),
   });
-  scheduleStep(env, request, ctx, job.id, job.run_token);
 }
 
 interface TitleJsonRow { type: TitleType; slug: string; data: string }
 interface EnrichedEpisodeRow { title_key: string; season: number; number: number; data: string }
 
-/** Publica catálogo, artefactos, fichas individuales, manifiesto y meta en KV. */
+/**
+ * Publica catálogo, artefactos, manifiesto y meta en KV.
+ * Para respetar el límite de subrequests y cuota diaria de KV en Cloudflare Free,
+ * solo escribe claves individuales `title:*` cuando hay <= 20 títulos (o si se fuerza);
+ * para catálogos grandes /api/title/:type/:slug consulta D1 / artefacto KV automáticamente.
+ */
 export async function publishCatalog(
   env: Env,
   catalog: Catalog,
   runInfo?: { jobId: string; mode: 'full' | 'lite' },
+  options?: { writeTitleKeys?: boolean },
 ): Promise<CatalogManifest> {
   const artifacts = serializeArtifacts(catalog);
   const encoder = new TextEncoder();
@@ -553,9 +554,12 @@ export async function publishCatalog(
   });
 
   const all = [...catalog.movies, ...catalog.series];
-  await mapLimit(all, KV_CONCURRENCY, async (title) => {
-    await env.CATALOG_CACHE.put(`title:${title.type}:${title.slug}`, JSON.stringify(title));
-  });
+  const shouldWriteTitleKeys = options?.writeTitleKeys ?? (all.length <= 20);
+  if (shouldWriteTitleKeys) {
+    await mapLimit(all, KV_CONCURRENCY, async (title) => {
+      await env.CATALOG_CACHE.put(`title:${title.type}:${title.slug}`, JSON.stringify(title));
+    });
+  }
 
   const manifest: CatalogManifest = {
     schema: catalog.meta.schema,
@@ -594,6 +598,7 @@ async function assembleStep(env: Env, job: JobRow): Promise<void> {
     } catch { /* ignore corrupted row */ }
   }
 
+  const updatedSeriesStatements: D1PreparedStatement[] = [];
   const titles = rows.results
     .map((r) => {
       try {
@@ -606,15 +611,26 @@ async function assembleStep(env: Env, job: JobRow): Promise<void> {
               enrichedByKey.get(`${tKey}:${ep.season}x${ep.number}`) ?? ep,
             ),
           }));
+          title.seasonsCount = title.seasons.length;
+          title.episodesCount = title.seasons.reduce((acc, s) => acc + s.episodes.length, 0);
+          updatedSeriesStatements.push(
+            env.CATALOG_DB.prepare('UPDATE titles SET data = ? WHERE key = ?')
+              .bind(JSON.stringify(title), tKey),
+          );
+        } else {
+          title.seasonsCount = title.seasons.length;
+          title.episodesCount = title.seasons.reduce((acc, s) => acc + s.episodes.length, 0);
         }
-        title.seasonsCount = title.seasons.length;
-        title.episodesCount = title.seasons.reduce((acc, s) => acc + s.episodes.length, 0);
         return title;
       } catch {
         return null;
       }
     })
     .filter((t): t is Title => t !== null);
+
+  if (updatedSeriesStatements.length) {
+    await batchExec(env.CATALOG_DB, updatedSeriesStatements);
+  }
 
   sortTitles(titles);
 

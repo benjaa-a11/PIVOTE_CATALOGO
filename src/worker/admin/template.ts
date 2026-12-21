@@ -121,11 +121,22 @@ export const ADMIN_BODY = `
             <div class="panel-head" style="margin-bottom:8px">
               <div>
                 <h3 class="panel-title">Job actual</h3>
-                <p class="panel-desc" id="jobSummaryLine">Sin job activo seleccionado.</p>
+                <p class="panel-desc" id="jobSummaryLine">Sin ningún job activo. Elige un modo y pulsa «Iniciar scrape».</p>
               </div>
               <div class="row" id="jobActions">
+                <button type="button" class="btn btn-sm" id="stepNowBtn" hidden>Continuar</button>
                 <button type="button" class="btn btn-danger btn-sm" id="cancelBtn" hidden>Cancelar</button>
                 <button type="button" class="btn btn-primary btn-sm" id="resumeBtn" hidden>Reanudar</button>
+              </div>
+            </div>
+
+            <div id="jobProgressWrap" class="job-progress" hidden>
+              <div class="job-progress-head">
+                <span id="jobProgressLabel">Preparando lote…</span>
+                <span class="job-progress-pct" id="jobProgressPct">0%</span>
+              </div>
+              <div class="job-progress-track" role="progressbar" id="jobProgressBar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div class="job-progress-fill" id="jobProgressFill"></div>
               </div>
             </div>
 
@@ -152,7 +163,35 @@ export const ADMIN_BODY = `
               </div>
             </div>
 
-            <pre class="code-box" id="job">Sin job.</pre>
+            <div id="jobErrorBanner" class="notice notice-error" style="margin-top:12px" hidden></div>
+
+            <div id="jobMetricsGrid" class="job-metrics" hidden>
+              <div class="job-metric">
+                <span class="job-metric-label">Páginas exploradas</span>
+                <span class="job-metric-value" id="jmPages">—</span>
+                <span class="job-metric-sub" id="jmPagesSub">Sin datos</span>
+              </div>
+              <div class="job-metric">
+                <span class="job-metric-label">Títulos descubiertos</span>
+                <span class="job-metric-value" id="jmDiscovered">0</span>
+                <span class="job-metric-sub" id="jmDiscoveredSub">0 películas · 0 series</span>
+              </div>
+              <div class="job-metric">
+                <span class="job-metric-label">Avance procesado</span>
+                <span class="job-metric-value" id="jmProcessed">0 títulos</span>
+                <span class="job-metric-sub" id="jmProcessedSub">0 episodios</span>
+              </div>
+              <div class="job-metric">
+                <span class="job-metric-label">Duración y errores</span>
+                <span class="job-metric-value" id="jmDuration">0 s</span>
+                <span class="job-metric-sub" id="jmErrorsSub">0 errores</span>
+              </div>
+            </div>
+
+            <div id="jobFooterMeta" class="job-footer-meta" hidden>
+              <span class="mono" id="jmIdLine"></span>
+              <span id="jmTimeLine"></span>
+            </div>
 
             <div class="divider"></div>
 

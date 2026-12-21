@@ -488,4 +488,61 @@ test('ensureSchema uses D1-safe single-line batch statements and ignores duplica
   assert.equal(executed.length, SCHEMA_STATEMENTS.length + 2);
 });
 
+test('POST /api/scrape/:id/step drives full scrape without self-fetch and /api/title falls back to D1', async (t) => {
+  const { server, storage } = createAppServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const realFetch = globalThis.fetch;
+
+  const movieListHtml = `<a class="Posters-link" href="/pelicula/step-film"><p>Step Film (2026)</p></a>`;
+  const seriesListHtml = `<a class="Posters-link" href="/serie/step-show"><p>Step Show (2026)</p></a>`;
+  const movieDetailHtml = `<h1 class="fiche-title">Step Film</h1><div class="fiche-synopsis">Sinopsis step</div><span data-views-item="55">12</span><a href="#option1">Srv</a><script>video[1]='https://embed.example/sf';</script>`;
+  const seriesDetailHtml = `<h1 class="fiche-title">Step Show</h1><div class="fiche-synopsis">Sinopsis serie</div><span data-views-item="66">34</span>`;
+
+  globalThis.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : (input instanceof URL ? input.href : input.url);
+    if (url.startsWith(base)) return realFetch(input, init);
+    if (url === 'https://pelisplushd.bz/peliculas') return Promise.resolve(new Response(movieListHtml, { status: 200 }));
+    if (url === 'https://pelisplushd.bz/series') return Promise.resolve(new Response(seriesListHtml, { status: 200 }));
+    if (url === 'https://pelisplushd.bz/pelicula/step-film') return Promise.resolve(new Response(movieDetailHtml, { status: 200 }));
+    if (url === 'https://pelisplushd.bz/serie/step-show') return Promise.resolve(new Response(seriesDetailHtml, { status: 200 }));
+    return Promise.resolve(new Response('not found', { status: 404 }));
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  const startRes = await realFetch(`${base}/api/scrape`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'lite', pageLimit: 1 }),
+  });
+  assert.equal(startRes.status, 202);
+  const started = await startRes.json();
+  assert.equal(started.stepUrl, `/api/scrape/${started.jobId}/step`);
+
+  let lastStep = null;
+  for (let i = 0; i < 8; i++) {
+    const res = await realFetch(`${base}${started.stepUrl}`, { method: 'POST' });
+    assert.equal(res.status, 200);
+    lastStep = await res.json();
+    if (lastStep.done) break;
+  }
+  assert.equal(lastStep.done, true);
+  assert.equal(lastStep.job.phase, 'done');
+  assert.equal(lastStep.job.discovered.movies, 1);
+  assert.equal(lastStep.job.discovered.series, 1);
+  assert.equal(lastStep.job.processed.titles, 2);
+
+  // Remove individual KV title key to verify D1 fallback works cleanly
+  storage.store.delete('title:movie:step-film');
+  const titleRes = await realFetch(`${base}/api/title/movie/step-film`);
+  assert.equal(titleRes.status, 200);
+  const titleJson = await titleRes.json();
+  assert.equal(titleJson.title, 'Step Film');
+  assert.equal(titleJson.servers[0].url, 'https://embed.example/sf');
+});
+
+
 

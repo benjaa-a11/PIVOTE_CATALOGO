@@ -4,9 +4,9 @@ import type { ExecutionContext } from '@cloudflare/workers-types';
 import { KV_KEYS } from './env.ts';
 import type { Env } from './env.ts';
 import { ADMIN_HTML } from './admin.ts';
-import type { TitleStub } from '../core/types.ts';
+import type { Title, TitleStub } from '../core/types.ts';
 import {
-  cancelJob, getJobStatus, listJobs, resumeJob, startJob,
+  advanceJob, cancelJob, getJobStatus, listJobs, resumeJob, startJob,
 } from './engine.ts';
 
 const JSON_HEADERS: Record<string, string> = {
@@ -243,6 +243,8 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
 }
 
 function jobView(job: NonNullable<Awaited<ReturnType<typeof getJobStatus>>>) {
+  const parsedMeta = safeJsonParse<Record<string, unknown> | null>(job.meta, null);
+  const lastError = parsedMeta && typeof parsedMeta.error === 'string' ? parsedMeta.error : null;
   return {
     jobId: job.id,
     mode: job.mode,
@@ -266,8 +268,9 @@ function jobView(job: NonNullable<Awaited<ReturnType<typeof getJobStatus>>>) {
       episodes: job.processed_episodes,
     },
     errors: job.errors,
+    lastError,
     finished: job.finished === 1,
-    meta: safeJsonParse<unknown>(job.meta, null),
+    meta: lastError ? null : parsedMeta,
   };
 }
 
@@ -336,15 +339,17 @@ async function handleAdmin(
     }
 
     try {
-      const job = await startJob(env, request, ctx, mode, pageLimit);
+      const started = await startJob(env, request, ctx, mode, pageLimit);
       return json({
         ok: true,
-        jobId: job.jobId,
+        jobId: started.jobId,
         mode,
         pageLimit,
         status: 'running',
-        statusUrl: `/api/scrape/${job.jobId}`,
-        note: 'El scrape NO corre por cron: avanza por pasos manuales encadenados.',
+        statusUrl: `/api/scrape/${started.jobId}`,
+        stepUrl: `/api/scrape/${started.jobId}/step`,
+        job: jobView(started.job),
+        note: 'El scrape avanza bajo demanda paso a paso mediante POST /api/scrape/:id/step.',
       }, request, env, 202, noStore);
     } catch (failure) {
       await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'idle', activeJobId: null }));
@@ -358,6 +363,19 @@ async function handleAdmin(
     const job = await getJobStatus(env, parts[2]!);
     if (!job) return error('Job no encontrado.', request, env, 404, noStore);
     return json({ ok: true, job: jobView(job) }, request, env, 200, noStore);
+  }
+
+  // POST /api/scrape/:id/step -> ejecuta exactamente una unidad de trabajo del job
+  if (parts.length === 4 && parts[1] === 'scrape' && parts[3] === 'step') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS', request, env);
+    const updated = await advanceJob(env, parts[2]!);
+    if (!updated) return error('Job no encontrado.', request, env, 404, noStore);
+    return json({
+      ok: true,
+      jobId: updated.id,
+      done: updated.finished === 1,
+      job: jobView(updated),
+    }, request, env, 200, noStore);
   }
 
   // POST /api/scrape/:id/cancel -> cancelación manual
@@ -380,28 +398,79 @@ async function handleAdmin(
     }
     const resumed = await resumeJob(env, request, ctx, parts[2]!);
     if (!resumed) return error('Job no encontrado o ya finalizado.', request, env, 404, noStore);
-    return json({ ok: true, jobId: parts[2], status: 'running' }, request, env, 200, noStore);
+    return json({
+      ok: true,
+      jobId: parts[2],
+      status: 'running',
+      stepUrl: `/api/scrape/${parts[2]}/step`,
+      job: jobView(resumed),
+    }, request, env, 200, noStore);
   }
 
   return error('Ruta no reconocida.', request, env, 404, noStore);
 }
 
-/** Paso interno: lo llama el propio Worker mediante ctx.waitUntil(). */
-async function handleStep(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+/** Paso genérico POST /api/scrape/step con { jobId } en el cuerpo. */
+async function handleStep(request: Request, env: Env): Promise<Response> {
   const noStore = { 'Cache-Control': 'no-store' };
   if (request.method !== 'POST') {
     return methodNotAllowed('POST, OPTIONS', request, env);
   }
-  const token = request.headers.get('X-Internal-Token') ?? '';
-  if (!token) return error('Token interno requerido.', request, env, 401, noStore);
-
   let body: { jobId?: string } = {};
   try { body = (await request.json()) as typeof body; } catch { /* inválido */ }
   if (!body.jobId) return error('jobId requerido.', request, env, 400, noStore);
 
-  const { runStep } = await import('./engine.ts');
-  await runStep(env, request, ctx, body.jobId, token);
-  return json({ ok: true, advanced: body.jobId }, request, env, 200, noStore);
+  const updated = await advanceJob(env, body.jobId);
+  if (!updated) return error('Job no encontrado.', request, env, 404, noStore);
+  return json({ ok: true, advanced: body.jobId, done: updated.finished === 1, job: jobView(updated) }, request, env, 200, noStore);
+}
+
+/** Sirve ficha individual desde KV, o con respaldo en D1 y artefactos de sección. */
+async function serveTitle(
+  env: Env,
+  request: Request,
+  type: 'movie' | 'series',
+  slug: string,
+): Promise<Response> {
+  const kvKey = `title:${type}:${slug}`;
+  let raw = await env.CATALOG_CACHE.get(kvKey);
+
+  if (!raw) {
+    try {
+      const row = await env.CATALOG_DB
+        .prepare('SELECT data FROM titles WHERE key = ?')
+        .bind(`${type}:${slug}`)
+        .first<{ data: string }>();
+      if (row?.data) raw = row.data;
+    } catch { /* tabla aún no inicializada */ }
+  }
+
+  if (!raw) {
+    const sectionRaw = await env.CATALOG_CACHE.get(type === 'movie' ? KV_KEYS.movies : KV_KEYS.series);
+    const parsed = safeJsonParse<{ items?: Title[] } | null>(sectionRaw, null);
+    const found = parsed?.items?.find((item) => item.slug === slug);
+    if (found) raw = JSON.stringify(found);
+  }
+
+  if (!raw) {
+    return error('Título no disponible todavía. Ejecuta un scrape primero.', request, env, 404);
+  }
+
+  const etag = etagFor(raw);
+  const headers: Record<string, string> = {
+    ...JSON_HEADERS,
+    ...SECURITY_HEADERS,
+    ETag: etag,
+    'Cache-Control': 'public, max-age=300, stale-while-revalidate=86400',
+    ...cors(request, env),
+  };
+  if (matchesIfNoneMatch(request.headers.get('If-None-Match'), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(raw, { status: 200, headers });
 }
 
 async function routeRequest(
@@ -518,11 +587,11 @@ async function routeRequest(
     if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
     let slug = titleMatch[2]!;
     try { slug = decodeURIComponent(slug); } catch { /* se usa tal cual */ }
-    return serveCachedJson(env, request, `title:${titleMatch[1]}:${slug}`, 'Título');
+    return serveTitle(env, request, titleMatch[1] as 'movie' | 'series', slug);
   }
 
   if (path === '/api/scrape/step') {
-    return handleStep(request, env, ctx);
+    return handleStep(request, env);
   }
 
   if (path === '/api/admin/verify' || path === '/api/scrape' || path.startsWith('/api/scrape/')) {

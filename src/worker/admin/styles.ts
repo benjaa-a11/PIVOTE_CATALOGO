@@ -548,6 +548,102 @@ export const ADMIN_STYLES = `
     color: var(--ink-secondary);
   }
 
+  /* Structured Job Monitor */
+  .job-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 14px 0 4px;
+  }
+
+  .job-progress-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 13px;
+    color: var(--ink-secondary);
+  }
+
+  .job-progress-pct {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .job-progress-track {
+    height: 8px;
+    border-radius: 99px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .job-progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 99px;
+    background: var(--accent);
+    transition: width 260ms var(--ease), background-color 200ms var(--ease);
+  }
+
+  .job-progress-fill[data-status="complete"] { background: var(--ok); }
+  .job-progress-fill[data-status="cancelled"] { background: var(--warn); }
+  .job-progress-fill[data-status="error"] { background: var(--danger); }
+
+  .job-metrics {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 12px;
+  }
+
+  .job-metric {
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .job-metric-label {
+    font-size: 12px;
+    color: var(--ink-muted);
+    font-weight: 500;
+  }
+
+  .job-metric-value {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .job-metric-sub {
+    font-size: 12px;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .job-footer-meta {
+    margin-top: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
   /* Data grid / tables */
   .table-wrap {
     width: 100%;
@@ -931,6 +1027,7 @@ export const ADMIN_STYLES = `
     .kpi-cell:nth-last-child(-n+2) { border-bottom: 0; }
 
     .stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .job-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .meter-list { grid-template-columns: minmax(0, 1fr); }
     .api-grid { grid-template-columns: minmax(0, 1fr); }
     .detail-hero { grid-template-columns: minmax(0, 1fr); }
