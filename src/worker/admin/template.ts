@@ -346,7 +346,14 @@ export const ADMIN_BODY = `
         <div class="page-head">
           <div>
             <h1 class="page-title" id="heading-api">API y consola de pruebas</h1>
-            <p class="page-sub">Prueba cualquier endpoint público en vivo e inspecciona cabeceras ETag y cuerpo JSON.</p>
+            <p class="page-sub">CORS abierto (<code class="inline-code">*</code>) con cabeceras <code class="inline-code">ETag</code> y <code class="inline-code">X-Cache</code> expuestas para consumir desde cualquier dominio o app.</p>
+          </div>
+          <div class="meta-line">
+            <span>CORS *</span>
+            <span aria-hidden="true">·</span>
+            <span>Sin autenticación</span>
+            <span aria-hidden="true">·</span>
+            <span>Preflight cacheado 24h</span>
           </div>
         </div>
 
@@ -368,6 +375,16 @@ export const ADMIN_BODY = `
               <pre class="code-box" id="apiRespBody">{}</pre>
             </div>
           </div>
+
+          <div class="divider"></div>
+          <div class="panel-head" style="margin-bottom:10px">
+            <div>
+              <h3 class="panel-title">Consumo directo desde cualquier web (fetch)</h3>
+              <p class="panel-desc">Funciona desde cualquier origen HTTPS, localhost, iframe o app móvil sin errores de CORS.</p>
+            </div>
+            <button type="button" class="btn btn-sm" id="copyFetchBtn">Copiar JS</button>
+          </div>
+          <pre class="code-box" id="fetchSnippet" style="max-height:160px"></pre>
 
           <div class="divider"></div>
           <div class="panel-head" style="margin-bottom:10px">

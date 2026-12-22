@@ -194,6 +194,9 @@ export function createAppServer(options?: {
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
           res.setHeader('X-Content-Type-Options', 'nosniff');
           res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
           res.end(JSON.stringify({ ok: false, error: 'Cuerpo demasiado grande (máximo 1 MiB).' }));
           req.resume();
           return;
@@ -246,6 +249,10 @@ export function createAppServer(options?: {
         res.statusCode = 500;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
         res.end(JSON.stringify({ ok: false, error: 'Error interno del servidor.' }));
       } else {
         res.end();

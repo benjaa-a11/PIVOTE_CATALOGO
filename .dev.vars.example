@@ -1,2 +1,2 @@
-# Copiar a .dev.vars para `wrangler dev`. NO subir el archivo real.
-ADMIN_TOKEN=cambia-este-token
+# Opcional para wrangler dev local. El servicio es de acceso libre con CORS abierto (*).
+ALLOWED_ORIGIN=*

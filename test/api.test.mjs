@@ -238,3 +238,56 @@ test('panel admin en /admin está abierto sin pedir token', async () => {
   assert.match(html, /Cancelar/);
   assert.doesNotMatch(html, /ADMIN_TOKEN/);
 });
+
+test('CORS universal abierto (*) en preflight, encabezados personalizados, PNA, errores y Origin null', async () => {
+  const { env, kv, ctx } = makeEnv();
+  env.ALLOWED_ORIGIN = 'https://otra-web.example';
+
+  // Preflight OPTIONS con encabezados personalizados y Private Network Access
+  const preflight = await handleRequest(request('/api/scrape', {
+    method: 'OPTIONS',
+    headers: {
+      Origin: 'https://cualquier-app.dev',
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'Content-Type, X-Custom-Client, Cache-Control',
+      'Access-Control-Request-Private-Network': 'true',
+    },
+  }), env, ctx);
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), '*');
+  assert.equal(preflight.headers.get('Access-Control-Allow-Headers'), 'Content-Type, X-Custom-Client, Cache-Control');
+  assert.equal(preflight.headers.get('Access-Control-Allow-Private-Network'), 'true');
+  assert.equal(preflight.headers.get('Access-Control-Max-Age'), '86400');
+  assert.equal(preflight.headers.get('Cross-Origin-Resource-Policy'), 'cross-origin');
+  assert.match(preflight.headers.get('Access-Control-Expose-Headers') ?? '', /ETag/);
+  assert.match(preflight.headers.get('Access-Control-Expose-Headers') ?? '', /X-Cache/);
+
+  // Respuestas desde Origin: null (iframe sandbox / file://) y errores 404/405 siempre llevan CORS *
+  const notFound = await handleRequest(request('/api/no-existe', {
+    headers: { Origin: 'null' },
+  }), env, ctx);
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.headers.get('Access-Control-Allow-Origin'), '*');
+  assert.equal(notFound.headers.get('Cross-Origin-Resource-Policy'), 'cross-origin');
+
+  // Búsqueda por slug y paginación hasMore
+  kv.set('catalog/index.json', JSON.stringify({
+    meta: { counts: { total: 2 } },
+    items: [
+      { id: 1, slug: 'xibalba-mR0Mnn', type: 'movie', title: 'Xibalba', year: 2017, rating: 4, url: 'u1', poster: null },
+      { id: 2, slug: 'dexter-resurreccion', type: 'series', title: 'Dexter', year: 2025, rating: 8, url: 'u2', poster: null },
+    ],
+  }));
+  const bySlug = await handleRequest(request('/api/search?q=mR0Mnn&limit=1', {
+    headers: { Origin: 'https://mi-frontend.vercel.app' },
+  }), env, ctx);
+  assert.equal(bySlug.status, 200);
+  assert.equal(bySlug.headers.get('Access-Control-Allow-Origin'), '*');
+  const slugBody = await bySlug.json();
+  assert.equal(slugBody.total, 1);
+  assert.equal(slugBody.hasMore, false);
+  assert.equal(slugBody.items[0].slug, 'xibalba-mR0Mnn');
+
+  const paged = await handleRequest(request('/api/search?limit=1&offset=0'), env, ctx);
+  assert.equal((await paged.json()).hasMore, true);
+});

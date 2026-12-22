@@ -28,13 +28,14 @@ export const ADMIN_SCRIPT = `
   };
 
   var PUBLIC_ENDPOINTS = [
-    { path: '/health', desc: 'Información del servicio y endpoints' },
+    { path: '/health', desc: 'Información del servicio, CORS (*) y endpoints' },
     { path: '/api/status', desc: 'Estado del worker, último run y meta' },
     { path: '/api/meta', desc: 'Conteos y cobertura del catálogo' },
-    { path: '/api/search?q=&limit=10', desc: 'Búsqueda paginada sobre el índice' },
+    { path: '/api/search?q=&limit=10', desc: 'Búsqueda paginada por título o slug' },
     { path: '/api/index', desc: 'Índice ligero completo' },
-    { path: '/api/catalog/movies', desc: 'Todas las películas normalizadas' },
-    { path: '/api/catalog/series', desc: 'Todas las series normalizadas' },
+    { path: '/api/catalog', desc: 'Catálogo completo (películas y series)' },
+    { path: '/api/catalog/movies', desc: 'Películas con servidores reales resueltos' },
+    { path: '/api/catalog/series', desc: 'Series con temporadas y episodios' },
     { path: '/api/file/manifest.json', desc: 'Manifiesto con tamaños y SHA-256' }
   ];
 
@@ -1174,8 +1175,9 @@ export const ADMIN_SCRIPT = `
   });
 
   /* ---- Consola API ---- */
-  function renderEndpointList() {
-    el('endpointList').innerHTML = PUBLIC_ENDPOINTS.map(function(ep) {
+  function renderEndpointList(sampleEndpoints) {
+    var list = PUBLIC_ENDPOINTS.concat(Array.isArray(sampleEndpoints) ? sampleEndpoints : []);
+    el('endpointList').innerHTML = list.map(function(ep) {
       return '<div class="endpoint-item">' +
         '<div style="min-width:0"><span class="endpoint-path">GET ' + esc(ep.path) + '</span>' +
         '<span class="endpoint-desc">' + esc(ep.desc) + '</span></div>' +
@@ -1184,9 +1186,47 @@ export const ADMIN_SCRIPT = `
     }).join('');
 
     var origin = window.location.origin;
+    var fetchEl = el('fetchSnippet');
+    if (fetchEl) {
+      fetchEl.textContent =
+        '// Desde cualquier dominio, app web o móvil (CORS abierto *)\\n' +
+        'const res = await fetch("' + origin + '/api/search?limit=20");\\n' +
+        'const { items, hasMore } = await res.json();\\n' +
+        '// Servidores reales de una película o episodio:\\n' +
+        'const srv = await fetch("' + origin + '/api/title/movie/" + items[0].slug + "/servers").then(r => r.json());';
+    }
     el('curlSnippet').textContent =
       'JOB=$(curl -s -X POST ' + origin + '/api/scrape -H "Content-Type: application/json" -d \\'{"mode":"lite","pageLimit":1}\\' | jq -r .jobId)\\n' +
       'while [ "$(curl -s -X POST ' + origin + '/api/scrape/$JOB/step | jq -r .done)" != "true" ]; do sleep 0.2; done';
+  }
+
+  function hydrateDynamicEndpoints() {
+    api('/api/search?limit=20', { method: 'GET' })
+      .then(function(r) { return r.ok ? r.json() : null; })
+      .then(function(data) {
+        if (!data || !Array.isArray(data.items) || !data.items.length) return;
+        var movie = null;
+        var series = null;
+        for (var i = 0; i < data.items.length; i++) {
+          if (!movie && data.items[i].type === 'movie') movie = data.items[i];
+          if (!series && data.items[i].type === 'series') series = data.items[i];
+        }
+        var extras = [];
+        if (movie) {
+          extras.push({
+            path: '/api/title/movie/' + encodeURIComponent(movie.slug) + '/servers',
+            desc: 'Servidores reales descifrados de película (' + movie.title + ')'
+          });
+        }
+        if (series) {
+          extras.push({
+            path: '/api/episode/' + encodeURIComponent(series.slug) + '/1/1',
+            desc: 'Servidores reales de episodio S1E1 (' + series.title + ')'
+          });
+        }
+        if (extras.length) renderEndpointList(extras);
+      })
+      .catch(function() {});
   }
 
   function runEndpointTest(path) {
@@ -1199,6 +1239,8 @@ export const ADMIN_SCRIPT = `
       .then(function(r) {
         var ms = Math.round(performance.now() - started);
         var etag = r.headers.get('ETag');
+        var xcache = r.headers.get('X-Cache');
+        var acao = r.headers.get('Access-Control-Allow-Origin');
         return r.text().then(function(txt) {
           var formatted = txt;
           try { formatted = JSON.stringify(JSON.parse(txt), null, 2); } catch (_) {}
@@ -1206,7 +1248,11 @@ export const ADMIN_SCRIPT = `
             formatted = formatted.slice(0, 24000) + '\\n… (truncado en visor; descarga el archivo para ver completo)';
           }
           state.lastApiJson = formatted;
-          el('apiRespMeta').textContent = 'HTTP ' + r.status + ' · ' + ms + ' ms' + (etag ? ' · ETag ' + etag : '');
+          el('apiRespMeta').textContent =
+            'HTTP ' + r.status + ' · ' + ms + ' ms' +
+            (acao ? ' · CORS ' + acao : '') +
+            (xcache ? ' · Cache ' + xcache : '') +
+            (etag ? ' · ETag ' + etag : '');
           el('apiRespBody').textContent = formatted;
           el('copyApiRespBtn').disabled = false;
         });
@@ -1228,6 +1274,12 @@ export const ADMIN_SCRIPT = `
     if (state.lastApiJson) copyText(state.lastApiJson, this);
   });
 
+  if (el('copyFetchBtn')) {
+    el('copyFetchBtn').addEventListener('click', function() {
+      copyText(el('fetchSnippet').textContent, this);
+    });
+  }
+
   el('copyCurlBtn').addEventListener('click', function() {
     copyText(el('curlSnippet').textContent, this);
   });
@@ -1235,6 +1287,7 @@ export const ADMIN_SCRIPT = `
   el('refreshAllBtn').addEventListener('click', function() {
     loadStatus();
     loadJobsHistory();
+    hydrateDynamicEndpoints();
     if (state.jobId) pollCurrentJob();
     if (state.view === 'explorer') loadExplorer();
   });
@@ -1243,5 +1296,6 @@ export const ADMIN_SCRIPT = `
   renderEndpointList();
   loadStatus();
   loadJobsHistory();
+  hydrateDynamicEndpoints();
 })();
 `;

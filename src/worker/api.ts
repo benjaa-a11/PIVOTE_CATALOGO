@@ -45,17 +45,30 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-function cors(request: Request, env: Env): Record<string, string> {
-  const origin = request.headers.get('Origin') ?? '';
-  const allowed = env.ALLOWED_ORIGIN
-    ? (origin === env.ALLOWED_ORIGIN ? origin : '')
-    : '*';
-  return {
-    'Access-Control-Allow-Origin': allowed || 'null',
-    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, If-None-Match',
-    Vary: 'Origin',
+const EXPOSED_HEADERS = 'ETag, X-Cache, Content-Length, Content-Type, Cache-Control, Allow';
+const DEFAULT_ALLOW_HEADERS =
+  'Accept, Authorization, Cache-Control, Content-Type, If-Modified-Since, If-None-Match, Origin, Pragma, Range, X-Requested-With';
+
+function cors(request: Request, _env: Env, isPreflight = false): Record<string, string> {
+  const reqHeaders = request.headers.get('Access-Control-Request-Headers')?.trim();
+  const headers: Record<string, string> = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': reqHeaders || DEFAULT_ALLOW_HEADERS,
+    'Access-Control-Expose-Headers': EXPOSED_HEADERS,
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'Timing-Allow-Origin': '*',
+    Vary: isPreflight
+      ? 'Origin, Access-Control-Request-Headers, Access-Control-Request-Method'
+      : 'Origin',
   };
+  if (request.headers.get('Access-Control-Request-Private-Network') === 'true') {
+    headers['Access-Control-Allow-Private-Network'] = 'true';
+  }
+  if (isPreflight) {
+    headers['Access-Control-Max-Age'] = '86400';
+  }
+  return headers;
 }
 
 function json(
@@ -221,7 +234,12 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
   let items: TitleStub[];
   if (q) {
     items = filtered
-      .map((entry) => ({ item: entry.item, score: entry.titleNorm.indexOf(q) }))
+      .map((entry) => {
+        const titleScore = entry.titleNorm.indexOf(q);
+        if (titleScore >= 0) return { item: entry.item, score: titleScore };
+        const slugScore = normalize(entry.item.slug || '').indexOf(q);
+        return { item: entry.item, score: slugScore >= 0 ? 1000 + slugScore : -1 };
+      })
       .filter(({ score }) => score >= 0)
       .sort((a, b) => a.score - b.score || a.item.title.localeCompare(b.item.title, 'es'))
       .map(({ item }) => item);
@@ -236,12 +254,14 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
     }
   }
 
+  const pageItems = items.slice(offset, offset + limit);
   return json({
     query: q || null,
     total: items.length,
     offset,
     limit,
-    items: items.slice(offset, offset + limit),
+    hasMore: offset + pageItems.length < items.length,
+    items: pageItems,
   }, request, env, 200, {
     'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
   });
@@ -837,12 +857,12 @@ async function routeRequest(
   const isRead = method === 'GET' || method === 'HEAD';
 
   if (method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...cors(request, env) } });
+    return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...cors(request, env, true) } });
   }
 
   if (path === '/favicon.ico') {
     if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
-    return new Response(null, { status: 204, headers: SECURITY_HEADERS });
+    return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...cors(request, env) } });
   }
 
   if (path === '/admin' || (path === '/' && isRead && (request.headers.get('Accept') ?? '').includes('text/html'))) {
@@ -861,8 +881,10 @@ async function routeRequest(
     return json({
       ok: true,
       service: 'Pivote · Pelisplushd Catalog API',
-      version: '1.2.0',
+      version: '1.3.0',
       mode: 'on-demand',
+      cors: '*',
+      openAccess: true,
       storage: 'D1 + KV (free plan)',
       endpoints: [
         'GET /api/meta', 'GET /api/status', 'GET /api/search?q=', 'GET /api/index',

@@ -17,6 +17,6 @@ binding = "CATALOG_CACHE"
 id = "bf8268a71a6547b8a49af261883593ce"
 
 [vars]
-ALLOWED_ORIGIN = ""
+ALLOWED_ORIGIN = "*"
 
-# Sin R2, sin Workflows y sin [triggers] cron: todo corre bajo demanda y sin token.
+# Sin R2, sin Workflows y sin [triggers] cron: acceso libre, CORS abierto (*) y ejecución bajo demanda.
