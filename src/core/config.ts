@@ -57,4 +57,21 @@ export const KV_KEYS = {
   meta: 'catalog:meta',
 } as const;
 
+export const KV_SHARD_COUNT = 64;
+
+/** Hash FNV-1a de 32 bits determinista para distribuir títulos en 64 shards de KV (< 25 MiB c/u). */
+export function kvShardIndex(titleKey: string, shardCount = KV_SHARD_COUNT): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < titleKey.length; i++) {
+    hash ^= titleKey.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) % shardCount;
+}
+
+export function kvShardKey(type: 'movie' | 'series', slug: string): string {
+  const idx = kvShardIndex(`${type}:${slug}`);
+  return `catalog/shards/${String(idx).padStart(2, '0')}.json`;
+}
+
 export const CACHE_TTL_SECONDS = 300;

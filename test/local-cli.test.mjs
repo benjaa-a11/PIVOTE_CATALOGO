@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { runLocalScrape } from '../src/node/local-scraper.ts';
-import { parseKvNamespaceIdFromWrangler, buildKvBulkEntries } from '../scripts/publish-cf.mjs';
+import { parseKvNamespaceIdFromWrangler, buildKvBulkEntries, chunkKvEntries } from '../scripts/publish-cf.mjs';
 import { handleRequest } from '../src/worker/api.ts';
 import { createExecutionContext, createMemoryStorage } from '../src/node/memory-storage.ts';
 
@@ -285,3 +285,100 @@ test('POST /api/import supports chunked upload, strips embed69 wrappers, publish
   assert.equal(movieJson.servers.length, 1);
   assert.equal(movieJson.servers[0].url, 'https://vidhidevip.com/v/import1');
 });
+
+test('64-shard KV upload serves full movies, episodes, and real servers with zero D1 or monolithic blobs', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pivote-shards-'));
+  try {
+    const meta = { schema: 'pivote-catalog/1.0.0', mode: 'full', counts: { movies: 1, series: 1, total: 2, seasons: 1, episodes: 1, servers: 2 } };
+    const movies = [
+      {
+        type: 'movie',
+        slug: 'shard-movie',
+        title: 'Shard Movie',
+        url: 'https://pelisplushd.bz/pelicula/shard-movie',
+        year: 2025,
+        synopsis: 'Full synopsis',
+        genres: ['Acción'],
+        rating: { value: 8.5, raw: '8.5/10', scale: 10, source: 'imdb' },
+        images: { poster: null, hero: null, thumbnail: null },
+        servers: [{ name: 'Vidhide', url: 'https://morencius.com/embed/shardm1', order: 1, language: 'LAT', kind: 'stream' }],
+        seasons: [],
+        seasonsCount: 0,
+        episodesCount: 0,
+      },
+    ];
+    const series = [
+      {
+        type: 'series',
+        slug: 'shard-series',
+        title: 'Shard Series',
+        url: 'https://pelisplushd.bz/serie/shard-series',
+        year: 2024,
+        synopsis: 'Series synopsis',
+        genres: ['Drama'],
+        rating: { value: 9, raw: '9/10', scale: 10, source: 'imdb' },
+        images: { poster: null, hero: null, thumbnail: null },
+        servers: [],
+        seasonsCount: 1,
+        episodesCount: 1,
+        seasons: [
+          {
+            number: 1,
+            episodes: [
+              {
+                season: 1,
+                number: 1,
+                title: 'Episodio Uno',
+                description: 'Desc',
+                image: null,
+                duration: 45,
+                premiere: false,
+                url: 'https://pelisplushd.bz/serie/shard-series#s1-e1',
+                hash: '#s1-e1',
+                servers: [{ name: 'Voe', url: 'https://voe.sx/e/sharde1', order: 1, language: 'LAT', kind: 'stream' }],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    await fs.writeFile(path.join(tmpDir, 'meta.json'), JSON.stringify(meta), 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'movies.json'), JSON.stringify({ meta, items: movies }), 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'series.json'), JSON.stringify({ meta, items: series }), 'utf8');
+
+    const bulk = await buildKvBulkEntries(tmpDir);
+    assert.ok(bulk.shardCountWritten >= 1);
+    const shardEntries = bulk.entries.filter((e) => e.key.startsWith('catalog/shards/'));
+    assert.ok(shardEntries.length >= 1);
+
+    const batches = chunkKvEntries(bulk.entries, 2048, 2);
+    assert.ok(batches.length >= 2, 'must split entries into bounded batches');
+
+    // Load ONLY the KV shard keys (no D1, no movies.json, no series.json!)
+    const mem = createMemoryStorage();
+    const env = { CATALOG_DB: mem.db, CATALOG_CACHE: mem.kv };
+    const ctx = createExecutionContext();
+    for (const entry of shardEntries) {
+      await mem.kv.put(entry.key, entry.value);
+    }
+
+    // Movie servers served straight from KV shard
+    const mRes = await handleRequest(new Request('http://localhost/api/title/movie/shard-movie/servers'), env, ctx);
+    assert.equal(mRes.status, 200);
+    const mJson = await mRes.json();
+    assert.equal(mJson.servers.length, 1);
+    assert.equal(mJson.servers[0].url, 'https://morencius.com/embed/shardm1');
+
+    // Episode servers served straight from KV shard with X-Cache: HIT
+    const eRes = await handleRequest(new Request('http://localhost/api/episode/shard-series/1/1'), env, ctx);
+    assert.equal(eRes.status, 200);
+    assert.equal(eRes.headers.get('X-Cache'), 'HIT');
+    const eJson = await eRes.json();
+    assert.equal(eJson.servers.length, 1);
+    assert.equal(eJson.servers[0].url, 'https://voe.sx/e/sharde1');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+

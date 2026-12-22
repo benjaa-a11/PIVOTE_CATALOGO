@@ -118,9 +118,21 @@ console.log(
 console.log(`[pivote] Artefactos guardados en: ${result.outDir}`);
 
 if (publishTarget === 'cf') {
-  console.log('\n[pivote] Publicando directo a Cloudflare KV (0 requests del Worker)...');
-  const pub = await publishToCloudflareKv(result.outDir);
-  console.log(`[pivote] Publicado en Cloudflare KV (${pub.namespaceId}): ${pub.keysWritten} claves actualizadas.`);
+  console.log('\n[pivote] Publicando directo a Cloudflare KV en proceso limpio (0 requests del Worker)...');
+  const { spawn } = await import('node:child_process');
+  const pubScript = path.join(ROOT, 'scripts', 'publish-cf.mjs');
+  await new Promise((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      ['--max-old-space-size=4096', pubScript, `--dir=${result.outDir}`],
+      { cwd: ROOT, stdio: 'inherit' },
+    );
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`publish-cf.mjs finalizó con código ${code}`));
+    });
+  });
 } else if (/^https?:\/\//i.test(publishTarget)) {
   console.log(`\n[pivote] Publicando por lotes en ${publishTarget}/api/import ...`);
   const pub = await publishToRemoteUrl(result.outDir, publishTarget, {

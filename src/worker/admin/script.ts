@@ -1582,7 +1582,7 @@ export const ADMIN_SCRIPT = `
 
   if (el('copyLocalCliBtn')) {
     el('copyLocalCliBtn').addEventListener('click', function() {
-      copyText(el('localCliSnippet').textContent, this);
+      copyText('npm run scrape -- --mode=fast --publish=cf', this);
     });
   }
 

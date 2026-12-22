@@ -1,7 +1,7 @@
 /** API pública + endpoints administrativos. Todo en D1/KV (plan gratuito). */
 
 import type { ExecutionContext } from '@cloudflare/workers-types';
-import { SOURCE_ORIGIN } from '../core/config.ts';
+import { kvShardKey, SOURCE_ORIGIN } from '../core/config.ts';
 import { fetchJson, fetchText } from '../core/http.ts';
 import { parseDetail, parseEpisodePayload } from '../core/parse.ts';
 import { groupServers, isEmbedAggregatorUrl, resolveServers } from '../core/servers.ts';
@@ -542,6 +542,16 @@ async function loadTitleRecord(
   const kvRaw = await env.CATALOG_CACHE.get(kvKey);
   if (kvRaw) {
     return { raw: kvRaw, title: safeJsonParse<Title | null>(kvRaw, null), fromKvKey: true };
+  }
+
+  // Lectura directa desde los 64 shards completos de KV (incluye todos los episodios y servidores reales).
+  const shardRaw = await env.CATALOG_CACHE.get(kvShardKey(type, slug));
+  if (shardRaw) {
+    const shardMap = safeJsonParse<Record<string, Title> | null>(shardRaw, null);
+    const fromShard = shardMap?.[`${type}:${slug}`] ?? null;
+    if (fromShard) {
+      return { raw: JSON.stringify(fromShard), title: fromShard, fromKvKey: true };
+    }
   }
 
   try {
