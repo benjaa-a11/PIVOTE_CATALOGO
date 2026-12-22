@@ -26,7 +26,7 @@ export interface PipelineStore {
 
 export interface JobState {
   jobId: string;
-  mode: 'full' | 'lite';
+  mode: 'full' | 'lite' | 'fast';
   startedAt: string;
   phase: 'init' | 'discover' | 'queue' | 'enrich' | 'assemble' | 'done';
   maxPages: { movie: number; series: number };
@@ -76,7 +76,7 @@ export function stateKey(jobId: string): string {
 export async function initJob(
   store: PipelineStore,
   jobId: string,
-  mode: 'full' | 'lite',
+  mode: 'full' | 'lite' | 'fast',
 ): Promise<JobState> {
   const startedAt = new Date().toISOString();
   const [movieHtml, seriesHtml] = await Promise.all([

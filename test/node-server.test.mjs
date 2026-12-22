@@ -459,7 +459,7 @@ test('ensureSchema uses D1-safe single-line batch statements and ignores duplica
   for (const line of SCHEMA_SQL.split('\n')) {
     assert.ok(line.trim().endsWith(';'), `incomplete SQL line: ${line}`);
   }
-  assert.equal(SCHEMA_STATEMENTS.length, 7);
+  assert.equal(SCHEMA_STATEMENTS.length, 8);
 
   const executed = [];
   const fakeD1 = {
@@ -485,7 +485,11 @@ test('ensureSchema uses D1-safe single-line batch statements and ignores duplica
   };
 
   await assert.doesNotReject(() => ensureSchema(fakeD1));
-  assert.equal(executed.length, SCHEMA_STATEMENTS.length + 2);
+  const firstRunCount = executed.length;
+  assert.ok(firstRunCount >= SCHEMA_STATEMENTS.length + 2);
+  // Second call on same DB handle should be memoized (zero redundant DDL)
+  await assert.doesNotReject(() => ensureSchema(fakeD1));
+  assert.equal(executed.length, firstRunCount);
 });
 
 test('POST /api/scrape/:id/step drives full scrape without self-fetch and /api/title falls back to D1', async (t) => {

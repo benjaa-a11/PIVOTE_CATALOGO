@@ -11,7 +11,7 @@ import type { Env } from './env.ts';
 import { ADMIN_HTML } from './admin.ts';
 import { ensureSchema } from './schema.ts';
 import {
-  advanceJob, cancelJob, getJobStatus, listJobs, resumeJob, startJob,
+  advanceJobDetailed, cancelJob, getJobStatus, importCatalogBatch, listJobs, resumeJob, startJob,
 } from './engine.ts';
 
 const JSON_HEADERS: Record<string, string> = {
@@ -270,19 +270,23 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
 function jobView(job: NonNullable<Awaited<ReturnType<typeof getJobStatus>>>) {
   const parsedMeta = safeJsonParse<Record<string, unknown> | null>(job.meta, null);
   const lastError = parsedMeta && typeof parsedMeta.error === 'string' ? parsedMeta.error : null;
+  const maxMovie = Math.max(0, job.max_movie_pages);
+  const maxSeries = Math.max(0, job.max_series_pages);
   return {
     jobId: job.id,
     mode: job.mode,
     phase: job.phase,
     status: job.finished === 1 ? (job.phase === 'done' ? 'complete' : job.phase) : 'running',
     pageLimit: job.page_limit ?? 0,
+    incremental: job.incremental === 1,
     startedAt: job.started_at,
     updatedAt: job.updated_at,
     pages: {
-      movie: Math.max(0, job.movie_page - 1),
-      maxMovie: job.max_movie_pages,
-      series: Math.max(0, job.series_page - 1),
-      maxSeries: job.max_series_pages,
+      movie: maxMovie > 0 ? Math.min(maxMovie, Math.max(0, job.movie_page - 1)) : 0,
+      maxMovie,
+      series: maxSeries > 0 ? Math.min(maxSeries, Math.max(0, job.series_page - 1)) : 0,
+      maxSeries,
+      done: job.discover_done_pages ?? 0,
     },
     discovered: {
       movies: job.discovered_movie,
@@ -291,6 +295,7 @@ function jobView(job: NonNullable<Awaited<ReturnType<typeof getJobStatus>>>) {
     processed: {
       titles: job.processed_titles,
       episodes: job.processed_episodes,
+      totalEpisodes: job.total_episodes ?? 0,
     },
     errors: job.errors,
     lastError,
@@ -327,7 +332,7 @@ async function handleAdmin(
       return methodNotAllowed('GET, HEAD, POST, OPTIONS', request, env);
     }
 
-    let body: { mode?: unknown; pageLimit?: unknown } = {};
+    let body: { mode?: unknown; pageLimit?: unknown; incremental?: unknown } = {};
     const rawBody = (await request.text()).trim();
     if (rawBody) {
       try {
@@ -335,16 +340,17 @@ async function handleAdmin(
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           return error('El cuerpo JSON debe ser un objeto.', request, env, 400, noStore);
         }
-        body = parsed as { mode?: unknown; pageLimit?: unknown };
+        body = parsed as { mode?: unknown; pageLimit?: unknown; incremental?: unknown };
       } catch {
         return error('Cuerpo JSON inválido.', request, env, 400, noStore);
       }
     }
 
-    if (body.mode !== undefined && body.mode !== 'full' && body.mode !== 'lite') {
-      return error('Modo inválido. Usa "full" o "lite".', request, env, 400, noStore);
+    if (body.mode !== undefined && body.mode !== 'full' && body.mode !== 'lite' && body.mode !== 'fast') {
+      return error('Modo inválido. Usa "fast", "lite" o "full".', request, env, 400, noStore);
     }
-    const mode = body.mode === 'lite' ? 'lite' : 'full';
+    const mode = body.mode === 'fast' ? 'fast' : (body.mode === 'lite' ? 'lite' : 'full');
+    const incremental = body.incremental === true || body.incremental === 1 || body.incremental === '1';
 
     let pageLimit = 0;
     if (body.pageLimit !== undefined && body.pageLimit !== null && body.pageLimit !== '') {
@@ -364,17 +370,18 @@ async function handleAdmin(
     }
 
     try {
-      const started = await startJob(env, request, ctx, mode, pageLimit);
+      const started = await startJob(env, request, ctx, mode, pageLimit, incremental);
       return json({
         ok: true,
         jobId: started.jobId,
         mode,
         pageLimit,
+        incremental,
         status: 'running',
         statusUrl: `/api/scrape/${started.jobId}`,
         stepUrl: `/api/scrape/${started.jobId}/step`,
         job: jobView(started.job),
-        note: 'El scrape avanza bajo demanda paso a paso mediante POST /api/scrape/:id/step.',
+        note: 'El scrape soporta ejecución paralela en múltiples carriles mediante POST /api/scrape/:id/step.',
       }, request, env, 202, noStore);
     } catch (failure) {
       await env.CATALOG_CACHE.put(KV_KEYS.state, JSON.stringify({ status: 'idle', activeJobId: null }));
@@ -390,16 +397,18 @@ async function handleAdmin(
     return json({ ok: true, job: jobView(job) }, request, env, 200, noStore);
   }
 
-  // POST /api/scrape/:id/step -> ejecuta exactamente una unidad de trabajo del job
+  // POST /api/scrape/:id/step -> ejecuta una unidad de trabajo (seguro en paralelo)
   if (parts.length === 4 && parts[1] === 'scrape' && parts[3] === 'step') {
     if (method !== 'POST') return methodNotAllowed('POST, OPTIONS', request, env);
-    const updated = await advanceJob(env, parts[2]!);
-    if (!updated) return error('Job no encontrado.', request, env, 404, noStore);
+    const result = await advanceJobDetailed(env, parts[2]!);
+    if (!result) return error('Job no encontrado.', request, env, 404, noStore);
     return json({
       ok: true,
-      jobId: updated.id,
-      done: updated.finished === 1,
-      job: jobView(updated),
+      jobId: result.job.id,
+      done: result.job.finished === 1,
+      busy: result.busy,
+      metrics: result.metrics,
+      job: jobView(result.job),
     }, request, env, 200, noStore);
   }
 
@@ -445,9 +454,83 @@ async function handleStep(request: Request, env: Env): Promise<Response> {
   try { body = (await request.json()) as typeof body; } catch { /* inválido */ }
   if (!body.jobId) return error('jobId requerido.', request, env, 400, noStore);
 
-  const updated = await advanceJob(env, body.jobId);
-  if (!updated) return error('Job no encontrado.', request, env, 404, noStore);
-  return json({ ok: true, advanced: body.jobId, done: updated.finished === 1, job: jobView(updated) }, request, env, 200, noStore);
+  const result = await advanceJobDetailed(env, body.jobId);
+  if (!result) return error('Job no encontrado.', request, env, 404, noStore);
+  return json({
+    ok: true,
+    advanced: body.jobId,
+    done: result.job.finished === 1,
+    busy: result.busy,
+    metrics: result.metrics,
+    job: jobView(result.job),
+  }, request, env, 200, noStore);
+}
+
+/** Importa catálogo generado localmente (sin gastar cuota de scrape en Cloudflare). */
+async function handleImport(request: Request, env: Env): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store' };
+  if (request.method !== 'POST') {
+    return methodNotAllowed('POST, OPTIONS', request, env);
+  }
+  const raw = (await request.text()).trim();
+  if (!raw) return error('Cuerpo JSON vacío.', request, env, 400, noStore);
+
+  let parsed: Record<string, unknown>;
+  try {
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      return error('El cuerpo debe ser un objeto JSON.', request, env, 400, noStore);
+    }
+    parsed = obj as Record<string, unknown>;
+  } catch {
+    return error('Cuerpo JSON inválido.', request, env, 400, noStore);
+  }
+
+  let titles: Title[] = [];
+  let mode: 'fast' | 'lite' | 'full' = 'fast';
+  let startedAt: string | undefined;
+  let errorsCount = 0;
+  let reset = false;
+  let finalize = true;
+
+  if (Array.isArray(parsed.titles)) {
+    titles = parsed.titles as Title[];
+    const rawMode = parsed.mode;
+    mode = rawMode === 'full' || rawMode === 'lite' ? rawMode : 'fast';
+    startedAt = typeof parsed.startedAt === 'string' ? parsed.startedAt : undefined;
+    errorsCount = Number(parsed.errors ?? 0) || 0;
+    reset = Boolean(parsed.reset);
+    finalize = parsed.finalize !== undefined ? Boolean(parsed.finalize) : true;
+  } else if (Array.isArray(parsed.movies) || Array.isArray(parsed.series)) {
+    const movies = Array.isArray(parsed.movies) ? (parsed.movies as Title[]) : [];
+    const series = Array.isArray(parsed.series) ? (parsed.series as Title[]) : [];
+    titles = [...movies, ...series];
+    const metaObj = parsed.meta && typeof parsed.meta === 'object' ? (parsed.meta as Record<string, unknown>) : null;
+    const rawMode = metaObj?.mode ?? parsed.mode;
+    mode = rawMode === 'full' || rawMode === 'lite' ? rawMode : 'fast';
+    startedAt = typeof metaObj?.generatedAt === 'string' ? metaObj.generatedAt : undefined;
+    errorsCount = Number(metaObj?.errors ?? 0) || 0;
+    reset = parsed.reset !== undefined ? Boolean(parsed.reset) : true;
+    finalize = parsed.finalize !== undefined ? Boolean(parsed.finalize) : true;
+  } else {
+    return error('Formato inválido: envía { titles: [...] } o { movies: [...], series: [...] }.', request, env, 400, noStore);
+  }
+
+  const res = await importCatalogBatch(env, {
+    mode,
+    startedAt,
+    errors: errorsCount,
+    reset,
+    finalize,
+    titles,
+  });
+
+  return json({
+    ok: true,
+    imported: res.imported,
+    finalized: res.finalized,
+    meta: res.meta,
+  }, request, env, 200, noStore);
 }
 
 async function loadTitleRecord(
@@ -881,8 +964,8 @@ async function routeRequest(
     return json({
       ok: true,
       service: 'Pivote · Pelisplushd Catalog API',
-      version: '1.3.0',
-      mode: 'on-demand',
+      version: '1.4.0',
+      mode: 'on-demand-parallel',
       cors: '*',
       openAccess: true,
       storage: 'D1 + KV (free plan)',
@@ -891,7 +974,7 @@ async function routeRequest(
         'GET /api/catalog', 'GET /api/catalog/movies', 'GET /api/catalog/series',
         'GET /api/title/:type/:slug', 'GET /api/title/:type/:slug/servers',
         'GET /api/episode/:slug/:season/:episode', 'GET /api/file/:name',
-        'GET /admin',
+        'GET /admin', 'POST /api/import',
         'POST /api/scrape', 'POST /api/scrape/:id/step', 'GET /api/scrape/:id',
         'POST /api/scrape/:id/cancel', 'POST /api/scrape/:id/resume',
       ],
@@ -985,6 +1068,10 @@ async function routeRequest(
     let slug = titleMatch[2]!;
     try { slug = decodeURIComponent(slug); } catch { /* se usa tal cual */ }
     return serveTitle(env, request, titleMatch[1] as 'movie' | 'series', slug);
+  }
+
+  if (path === '/api/import') {
+    return handleImport(request, env);
   }
 
   if (path === '/api/scrape/step') {

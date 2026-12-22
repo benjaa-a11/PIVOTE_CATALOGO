@@ -1,125 +1,132 @@
 /**
- * Runner local: ejecuta el mismo pipeline por fases que la API remota.
- * Útil para validar, generar el catálogo por primera vez o recuperarse de un fallo.
+ * Extractor CLI ultrarrápido local (0 consumo de Cloudflare Workers).
+ * Corre en tu PC o en GitHub Actions sin límites de subrequests ni CPU 10 ms.
  *
- *   node scripts/scrape.mjs --mode=full
- *   node scripts/scrape.mjs --mode=lite --sample=200
- *   node scripts/scrape.mjs --job=<id>   (reanuda un job interrumpido)
+ * Ejemplos:
+ *   npm run scrape                                              (catálogo completo modo fast, 24 conexiones)
+ *   npm run scrape -- --mode=lite --concurrency=20              (fichas + servidores reales películas)
+ *   npm run scrape -- --mode=full --pages=2                     (prueba rápida con episodios + servidores reales)
+ *   npm run scrape -- --mode=fast --incremental                 (solo títulos nuevos, segundos)
+ *   npm run scrape -- --mode=fast --resume                      (reanuda tras corte de red o Ctrl+C)
+ *   npm run scrape -- --mode=fast --publish=cf                  (extrae y publica directo a Cloudflare KV)
+ *   npm run scrape -- --mode=fast --publish=https://tu-api.dev  (extrae y sube por lotes a /api/import)
  */
-import fs from 'node:fs/promises';
+
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  assemble, buildQueue, discoverBatch, enrichBatch, initJob, queueKey,
-  stateKey,
-} from '../src/core/pipeline.ts';
-import { ARTIFACT_KEYS, BATCH_PAUSE_MS } from '../src/core/config.ts';
+import { runLocalScrape } from '../src/node/local-scraper.ts';
+import { publishToCloudflareKv, publishToRemoteUrl } from './publish-cf.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CACHE = path.join(ROOT, '.cache');
-const OUT = path.join(ROOT, 'out');
 
-const argv = Object.fromEntries(process.argv.slice(2).map((arg) => {
-  const [key, ...rest] = arg.replace(/^--/, '').split('=');
-  return [key, rest.join('=') ?? 'true'];
-}));
-const mode = argv.mode === 'lite' ? 'lite' : 'full';
-const jobId = argv.job || `local-${Date.now().toString(36)}`;
-const sample = argv.sample ? Number(argv.sample) : null;
-const maxPages = argv.pages ? Number(argv.pages) : null;
-const base = path.join(CACHE, 'jobs', jobId);
-
-await fs.mkdir(base, { recursive: true });
-await fs.mkdir(OUT, { recursive: true });
-
-const store = {
-  async put(key, value) {
-    const target = path.join(base, key);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.writeFile(target, value, 'utf8');
-  },
-  async get(key) {
-    try { return await fs.readFile(path.join(base, key), 'utf8'); } catch { return null; }
-  },
-  async list(prefix) {
-    const found = [];
-    async function walk(dir) {
-      let entries;
-      try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
-      for (const entry of entries) {
-        const full = path.join(dir, entry.name);
-        const rel = path.relative(base, full).replace(/\\/g, '/');
-        if (entry.isDirectory()) await walk(full);
-        else if (rel.startsWith(prefix)) found.push(rel);
-      }
+function parseArgs(args) {
+  const out = {};
+  for (const arg of args) {
+    if (!arg.startsWith('--')) continue;
+    const eq = arg.indexOf('=');
+    if (eq < 0) {
+      out[arg.slice(2)] = 'true';
+    } else {
+      out[arg.slice(2, eq)] = arg.slice(eq + 1);
     }
-    await walk(base);
-    return found.sort();
+  }
+  return out;
+}
+
+function fmtSec(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '0s';
+  const s = Math.round(sec);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}m ${rem}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+const argv = parseArgs(process.argv.slice(2));
+if (argv.help === 'true' || argv.h === 'true') {
+  console.log(`
+Pivote · Extractor Local (0 consumo Cloudflare)
+
+Opciones:
+  --mode=fast|lite|full   Modo de extracción (default: fast)
+                          fast: fichas completas + IMDb ID (servidores reales al instante bajo demanda)
+                          lite: fichas + servidores reales descifrados de todas las películas
+                          full: fichas + todos los episodios + servidores reales de todo
+  --pages=N               Límite de páginas por sección (default: 0 = catálogo completo)
+  --concurrency=N         Conexiones simultáneas adaptativas (default: 20, máx: 40)
+  --incremental           Omite títulos ya guardados en out/catalog.json
+  --resume                Reanuda desde el último checkpoint si se interrumpió
+  --out=DIR               Carpeta de salida (default: out)
+  --publish=cf|URL        Publica al terminar directo a Cloudflare KV ("cf") o vía /api/import ("https://...")
+`);
+  process.exit(0);
+}
+
+const mode = argv.mode === 'lite' || argv.mode === 'full' ? argv.mode : 'fast';
+const pages = argv.pages ? Number(argv.pages) : 0;
+const concurrency = argv.concurrency ? Number(argv.concurrency) : (mode === 'fast' ? 24 : 18);
+const incremental = argv.incremental === 'true' || argv.incremental === '1';
+const resume = argv.resume === 'true' || argv.resume === '1';
+const outDir = argv.out ? path.resolve(argv.out) : path.join(ROOT, 'out');
+const publishTarget = argv.publish || '';
+
+console.log(
+  `[pivote] Iniciando extracción local (0 cuota Cloudflare) · modo=${mode} · concurrencia=${concurrency}` +
+  `${pages > 0 ? ` · límite=${pages} págs/sección` : ' · catálogo completo'}` +
+  `${incremental ? ' · incremental' : ''}${resume ? ' · resume' : ''}`,
+);
+
+let lastPhase = '';
+const result = await runLocalScrape({
+  mode,
+  pages,
+  concurrency,
+  incremental,
+  resume,
+  outDir,
+  onProgress(ev) {
+    if (ev.phase === 'done') return;
+    if (ev.phase !== lastPhase) {
+      lastPhase = ev.phase;
+      if (ev.message) console.log(`[${ev.phase}] ${ev.message}`);
+    }
+    if (ev.total > 0) {
+      const pct = Math.min(100, Math.round((ev.done / ev.total) * 100));
+      const eta = ev.ratePerSec > 0 && ev.total > ev.done
+        ? ` · ETA ~${fmtSec((ev.total - ev.done) / ev.ratePerSec)}`
+        : '';
+      const unit = ev.phase === 'discover' ? 'págs/s' : ev.phase === 'enrichEpisodes' ? 'eps/s' : 'títulos/s';
+      const rateStr = ev.ratePerSec > 0 ? ` · ${ev.ratePerSec.toFixed(1)} ${unit}` : '';
+      const skipStr = ev.skipped > 0 ? ` · ${ev.skipped} reutilizados` : '';
+      console.log(
+        `[${ev.phase}] ${ev.done}/${ev.total} (${pct}%)${rateStr}${eta}${skipStr} · ${ev.activeConcurrency} conn · ${ev.errors} err`,
+      );
+    }
   },
-};
+});
 
-const log = (phase, message) => console.log(`[${new Date().toISOString()}] ${phase}: ${message}`);
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const pause = async () => { if (BATCH_PAUSE_MS > 0) await sleep(BATCH_PAUSE_MS); };
-const exists = async (key) => (await store.get(key)) !== null;
-const readState = async () => JSON.parse(await store.get(stateKey(jobId)));
+const sec = (result.stats.durationMs / 1000).toFixed(1);
+console.log(
+  `\n[pivote] COMPLETADO en ${sec}s -> ` +
+  `${result.catalog.meta.counts.movies} películas, ` +
+  `${result.catalog.meta.counts.series} series, ` +
+  `${result.catalog.meta.counts.episodes} episodios, ` +
+  `${result.catalog.meta.counts.servers} servidores reales, ` +
+  `${result.stats.errors} errores.`,
+);
+console.log(`[pivote] Artefactos guardados en: ${result.outDir}`);
 
-let state;
-if (await exists(stateKey(jobId))) {
-  state = await readState();
-  log('resume', `job ${jobId} en fase ${state.phase} (${state.processed} títulos)`);
-} else {
-  state = await initJob(store, jobId, mode);
-  if (maxPages) {
-    state.maxPages = {
-      movie: Math.min(state.maxPages.movie, maxPages),
-      series: Math.min(state.maxPages.series, maxPages),
-    };
-    state.listBatches = {
-      movie: Math.max(0, Math.ceil((state.maxPages.movie - 1) / 12)),
-      series: Math.max(0, Math.ceil((state.maxPages.series - 1) / 12)),
-    };
-    await store.put(stateKey(jobId), JSON.stringify(state));
-  }
-  log('init', `páginas movie=${state.maxPages.movie} series=${state.maxPages.series} · modo=${mode}`);
-}
-
-for (const type of ['movie', 'series']) {
-  for (let i = 0; i < state.listBatches[type]; i++) {
-    const key = ARTIFACT_KEYS.listShard(jobId, type, i + 1);
-    if (await exists(key)) continue;
-    const result = await discoverBatch(store, jobId, type, i);
-    log('discover', `${type} lote ${i + 1}/${state.listBatches[type]}: ${result.processed} títulos, ${result.errors} errores`);
-    await pause();
-  }
-}
-
-if (!state.titleBatches || !(await exists(queueKey(jobId, 0)))) {
-  state = await buildQueue(store, jobId);
-  log('queue', `${state.titleBatches} lotes de enriquecimiento`);
-}
-
-let planned = state.titleBatches;
-if (sample && planned > Math.ceil(sample / 40)) planned = Math.ceil(sample / 40);
-for (let i = 0; i < planned; i++) {
-  if (await exists(ARTIFACT_KEYS.titleShard(jobId, i))) continue;
-  const result = await enrichBatch(store, jobId, i);
-  log('enrich', `lote ${i + 1}/${planned}: ${result.processed} títulos, ${result.errors} errores`);
-  await pause();
-}
-
-if (!sample) {
-  const meta = await assemble(store, jobId);
-  for (const [key, name] of [
-    [ARTIFACT_KEYS.catalog, 'catalog.json'], [ARTIFACT_KEYS.movies, 'movies.json'],
-    [ARTIFACT_KEYS.series, 'series.json'], [ARTIFACT_KEYS.index, 'index.json'],
-    [ARTIFACT_KEYS.manifest, 'manifest.json'],
-  ]) {
-    const value = await store.get(key);
-    if (value) await fs.writeFile(path.join(OUT, name), value, 'utf8');
-  }
-  log('done', JSON.stringify(meta.counts));
-  console.log(`\nArtefactos en: ${OUT}`);
-} else {
-  log('sample', `Muestra de ${planned} lotes completada; se omite ensamblaje (usa sin --sample para publicar).`);
+if (publishTarget === 'cf') {
+  console.log('\n[pivote] Publicando directo a Cloudflare KV (0 requests del Worker)...');
+  const pub = await publishToCloudflareKv(result.outDir);
+  console.log(`[pivote] Publicado en Cloudflare KV (${pub.namespaceId}): ${pub.keysWritten} claves actualizadas.`);
+} else if (/^https?:\/\//i.test(publishTarget)) {
+  console.log(`\n[pivote] Publicando por lotes en ${publishTarget}/api/import ...`);
+  const pub = await publishToRemoteUrl(result.outDir, publishTarget, {
+    onChunk: (idx, total, sent, all) => {
+      console.log(`[publish] Lote ${idx}/${total} (${sent}/${all} títulos)`);
+    },
+  });
+  console.log(`[pivote] Publicado remotamente: ${pub.titles} títulos en ${pub.chunks} lotes.`);
 }

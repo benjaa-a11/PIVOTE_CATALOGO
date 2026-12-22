@@ -24,6 +24,10 @@ interface JobRecord {
   errors: number;
   finished: number;
   page_limit: number;
+  incremental: number;
+  discover_done_pages: number;
+  total_episodes: number;
+  assemble_claimed_at: number;
   meta: string | null;
   [key: string]: unknown;
 }
@@ -38,6 +42,8 @@ interface DiscoveredRecord {
   poster: string | null;
   rating: number | null;
   rating_raw: string | null;
+  status: number;
+  claimed_at: number;
 }
 
 interface TitleRecord {
@@ -62,6 +68,7 @@ interface EpisodeRecord {
   number: number;
   fetched: number;
   server_count: number;
+  claimed_at: number;
   data: string;
 }
 
@@ -151,7 +158,7 @@ export function createMemoryStorage(): MemoryStorage {
     },
   } as unknown as KVNamespace;
 
-  function makeResult<T>(results: T[]) {
+  function makeResult<T>(results: T[], changes = 0) {
     return {
       results,
       success: true as const,
@@ -159,10 +166,10 @@ export function createMemoryStorage(): MemoryStorage {
         duration: 0,
         size_after: 0,
         rows_read: results.length,
-        rows_written: 0,
+        rows_written: changes,
         last_row_id: 0,
-        changed_db: false,
-        changes: 0,
+        changed_db: changes > 0,
+        changes,
       },
     };
   }
@@ -184,12 +191,25 @@ export function createMemoryStorage(): MemoryStorage {
         } else if (/^SELECT data FROM titles WHERE key = \?/i.test(normalized)) {
           const found = titles.get(String(bound[0]));
           row = found ? { data: found.data } : null;
+        } else if (/^SELECT key, server_count, data FROM titles WHERE key = \?/i.test(normalized)) {
+          const found = titles.get(String(bound[0]));
+          row = found ? { key: found.key, server_count: found.server_count, data: found.data } : null;
         } else if (/^SELECT id, data, fetched FROM episodes WHERE title_key = \? AND season = \? AND number = \?/i.test(normalized)) {
           const [tk, s, n] = bound;
           const found = [...episodes.values()].find(
             (ep) => ep.title_key === String(tk) && ep.season === Number(s) && ep.number === Number(n),
           );
           row = found ? { id: found.id, data: found.data, fetched: found.fetched } : null;
+        } else if (/^SELECT COUNT\(\*\) AS pending FROM discovered WHERE status != 2/i.test(normalized)) {
+          let pending = 0;
+          for (const d of discovered.values()) if (d.status !== 2) pending++;
+          row = { pending };
+        } else if (/^SELECT COUNT\(\*\) AS pending FROM episodes WHERE fetched != 1/i.test(normalized)) {
+          let pending = 0;
+          for (const ep of episodes.values()) if (ep.fetched !== 1) pending++;
+          row = { pending };
+        } else if (/^SELECT COUNT\(\*\) AS total FROM episodes$/i.test(normalized)) {
+          row = { total: episodes.size };
         } else if (/COUNT\(\*\) AS count, SUM\(server_count\) AS servers FROM episodes/i.test(normalized)) {
           let servers = 0;
           for (const ep of episodes.values()) servers += ep.server_count || 0;
@@ -208,6 +228,22 @@ export function createMemoryStorage(): MemoryStorage {
             .sort((a, b) => compareLex(b.started_at, a.started_at))
             .slice(0, limit)
             .map((row) => ({ ...row }));
+          return makeResult(results as unknown as T[]);
+        }
+
+        if (/^SELECT title_key, season, number, data FROM episodes WHERE fetched = 1 ORDER BY id LIMIT \? OFFSET \?/i.test(normalized)) {
+          const limit = Number(bound[0] ?? 500);
+          const offset = Number(bound[1] ?? 0);
+          const results = [...episodes.values()]
+            .filter((ep) => ep.fetched === 1)
+            .sort((a, b) => a.id - b.id)
+            .slice(offset, offset + limit)
+            .map((ep) => ({
+              title_key: ep.title_key,
+              season: ep.season,
+              number: ep.number,
+              data: ep.data,
+            }));
           return makeResult(results as unknown as T[]);
         }
 
@@ -237,6 +273,17 @@ export function createMemoryStorage(): MemoryStorage {
           return makeResult(results as unknown as T[]);
         }
 
+        if (/FROM discovered WHERE status = 0 OR \(status = 1 AND claimed_at < \?\) ORDER BY key LIMIT \?/i.test(normalized)) {
+          const staleBefore = Number(bound[0] ?? 0);
+          const limit = Number(bound[1] ?? 0);
+          const results = [...discovered.values()]
+            .filter((row) => row.status === 0 || (row.status === 1 && row.claimed_at < staleBefore))
+            .sort((a, b) => compareLex(a.key, b.key))
+            .slice(0, limit)
+            .map((row) => ({ ...row }));
+          return makeResult(results as unknown as T[]);
+        }
+
         if (/FROM discovered WHERE key > \? ORDER BY key LIMIT \?/i.test(normalized)) {
           const cursor = String(bound[0] ?? '');
           const limit = Number(bound[1] ?? 0);
@@ -245,6 +292,28 @@ export function createMemoryStorage(): MemoryStorage {
             .sort((a, b) => compareLex(a.key, b.key))
             .slice(0, limit)
             .map((row) => ({ ...row }));
+          return makeResult(results as unknown as T[]);
+        }
+
+        if (/FROM episodes e JOIN titles t ON t\.key = e\.title_key WHERE e\.fetched = 0 OR \(e\.fetched = 2 AND e\.claimed_at < \?\) ORDER BY e\.id LIMIT \?/i.test(normalized)) {
+          const staleBefore = Number(bound[0] ?? 0);
+          const limit = Number(bound[1] ?? 0);
+          const results = [...episodes.values()]
+            .filter((ep) => ep.fetched === 0 || (ep.fetched === 2 && ep.claimed_at < staleBefore))
+            .sort((a, b) => a.id - b.id)
+            .slice(0, limit)
+            .map((ep) => {
+              const title = titles.get(ep.title_key);
+              const disc = discovered.get(ep.title_key);
+              return {
+                id: ep.id,
+                title_key: ep.title_key,
+                season: ep.season,
+                number: ep.number,
+                data: ep.data,
+                url: title?.url || disc?.url || '',
+              };
+            });
           return makeResult(results as unknown as T[]);
         }
 
@@ -269,10 +338,28 @@ export function createMemoryStorage(): MemoryStorage {
           return makeResult(results as unknown as T[]);
         }
 
+        if (/^SELECT type, slug, data FROM titles ORDER BY type, slug LIMIT \? OFFSET \?/i.test(normalized)) {
+          const limit = Number(bound[0] ?? 500);
+          const offset = Number(bound[1] ?? 0);
+          const results = [...titles.values()]
+            .sort((a, b) => compareLex(a.type, b.type) || compareLex(a.slug, b.slug))
+            .slice(offset, offset + limit)
+            .map((row) => ({ type: row.type, slug: row.slug, data: row.data }));
+          return makeResult(results as unknown as T[]);
+        }
+
         if (/^SELECT type, slug, data FROM titles ORDER BY type, slug/i.test(normalized)) {
           const results = [...titles.values()]
             .sort((a, b) => compareLex(a.type, b.type) || compareLex(a.slug, b.slug))
             .map((row) => ({ type: row.type, slug: row.slug, data: row.data }));
+          return makeResult(results as unknown as T[]);
+        }
+
+        if (/^SELECT key, server_count, data FROM titles WHERE key IN/i.test(normalized)) {
+          const wanted = new Set(bound.map((v) => String(v)));
+          const results = [...titles.values()]
+            .filter((row) => wanted.has(row.key))
+            .map((row) => ({ key: row.key, server_count: row.server_count, data: row.data }));
           return makeResult(results as unknown as T[]);
         }
 
@@ -314,13 +401,129 @@ export function createMemoryStorage(): MemoryStorage {
             errors: 0,
             finished: 0,
             page_limit: 0,
+            incremental: 0,
+            discover_done_pages: 0,
+            total_episodes: 0,
+            assemble_claimed_at: 0,
             meta: null,
           });
-          return makeResult([]);
+          return makeResult([], 1);
         }
 
-        if (/^UPDATE jobs SET (.+) WHERE id = \?/i.test(normalized)) {
-          const match = /^UPDATE jobs SET (.+) WHERE id = \?/i.exec(normalized);
+        // Atomic CAS for movie_page / series_page claim in discover
+        if (/^UPDATE jobs SET movie_page = \?, updated_at = \? WHERE id = \? AND phase = 'discover' AND movie_page = \?/i.test(normalized)) {
+          const [nextPage, updatedAt, id, expectedPage] = bound;
+          const row = jobs.get(String(id));
+          if (row && row.phase === 'discover' && row.movie_page === Number(expectedPage)) {
+            row.movie_page = Number(nextPage);
+            row.updated_at = String(updatedAt);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE jobs SET series_page = \?, updated_at = \? WHERE id = \? AND phase = 'discover' AND series_page = \?/i.test(normalized)) {
+          const [nextPage, updatedAt, id, expectedPage] = bound;
+          const row = jobs.get(String(id));
+          if (row && row.phase === 'discover' && row.series_page === Number(expectedPage)) {
+            row.series_page = Number(nextPage);
+            row.updated_at = String(updatedAt);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        // Atomic discover init claim (only one lane runs page 1)
+        if (/^UPDATE jobs SET max_movie_pages = -1, updated_at = \? WHERE id = \? AND phase = 'discover' AND max_movie_pages = 0 AND max_series_pages = 0/i.test(normalized)) {
+          const [updatedAt, id] = bound;
+          const row = jobs.get(String(id));
+          if (row && row.phase === 'discover' && row.max_movie_pages === 0 && row.max_series_pages === 0) {
+            row.max_movie_pages = -1;
+            row.updated_at = String(updatedAt);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        // Atomic counter increments for discover
+        if (/^UPDATE jobs SET discovered_movie = discovered_movie \+ \?, discovered_series = discovered_series \+ \?, discover_done_pages = discover_done_pages \+ \?, errors = errors \+ \?, updated_at = \? WHERE id = \?/i.test(normalized)) {
+          const [addM, addS, addP, addE, updatedAt, id] = bound;
+          const row = jobs.get(String(id));
+          if (row) {
+            row.discovered_movie += Number(addM ?? 0);
+            row.discovered_series += Number(addS ?? 0);
+            row.discover_done_pages += Number(addP ?? 0);
+            row.errors += Number(addE ?? 0);
+            row.updated_at = String(updatedAt);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        // Atomic counter increments for enrichTitles
+        if (/^UPDATE jobs SET processed_titles = processed_titles \+ \?, errors = errors \+ \?, updated_at = \? WHERE id = \?/i.test(normalized)) {
+          const [addT, addE, updatedAt, id] = bound;
+          const row = jobs.get(String(id));
+          if (row) {
+            row.processed_titles += Number(addT ?? 0);
+            row.errors += Number(addE ?? 0);
+            row.updated_at = String(updatedAt);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        // Atomic counter increments for enrichEpisodes
+        if (/^UPDATE jobs SET processed_episodes = processed_episodes \+ \?, errors = errors \+ \?, updated_at = \? WHERE id = \?/i.test(normalized)) {
+          const [addEp, addE, updatedAt, id] = bound;
+          const row = jobs.get(String(id));
+          if (row) {
+            row.processed_episodes += Number(addEp ?? 0);
+            row.errors += Number(addE ?? 0);
+            row.updated_at = String(updatedAt);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        // Atomic phase transition with expected current phase
+        if (/^UPDATE jobs SET phase = \?, total_episodes = \?, updated_at = \? WHERE id = \? AND phase = \?/i.test(normalized)) {
+          const [nextPhase, totalEps, updatedAt, id, expectedPhase] = bound;
+          const row = jobs.get(String(id));
+          if (row && row.phase === String(expectedPhase)) {
+            row.phase = String(nextPhase);
+            row.total_episodes = Number(totalEps ?? 0);
+            row.updated_at = String(updatedAt);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE jobs SET phase = \?, updated_at = \? WHERE id = \? AND phase = \?/i.test(normalized)) {
+          const [nextPhase, updatedAt, id, expectedPhase] = bound;
+          const row = jobs.get(String(id));
+          if (row && row.phase === String(expectedPhase)) {
+            row.phase = String(nextPhase);
+            row.updated_at = String(updatedAt);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        // Atomic assemble lock claim
+        if (/^UPDATE jobs SET assemble_claimed_at = \?, updated_at = \? WHERE id = \? AND phase = 'assemble' AND assemble_claimed_at < \?/i.test(normalized)) {
+          const [nowMs, updatedAt, id, staleBefore] = bound;
+          const row = jobs.get(String(id));
+          if (row && row.phase === 'assemble' && row.assemble_claimed_at < Number(staleBefore)) {
+            row.assemble_claimed_at = Number(nowMs);
+            row.updated_at = String(updatedAt);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE jobs SET (.+) WHERE id = \?$/i.test(normalized)) {
+          const match = /^UPDATE jobs SET (.+) WHERE id = \?$/i.exec(normalized);
           const id = String(bound[bound.length - 1]);
           const row = jobs.get(id);
           if (row && match) {
@@ -330,8 +533,9 @@ export function createMemoryStorage(): MemoryStorage {
             cols.forEach((col, idx) => {
               row[col] = bound[idx];
             });
+            return makeResult([], 1);
           }
-          return makeResult([]);
+          return makeResult([], 0);
         }
 
         if (/^INSERT OR IGNORE INTO discovered/i.test(normalized)) {
@@ -348,9 +552,56 @@ export function createMemoryStorage(): MemoryStorage {
               poster: poster == null ? null : String(poster),
               rating: rating == null ? null : Number(rating),
               rating_raw: rating_raw == null ? null : String(rating_raw),
+              status: 0,
+              claimed_at: 0,
             });
+            return makeResult([], 1);
           }
-          return makeResult([]);
+          return makeResult([], 0);
+        }
+
+        // Atomic claim / complete / release on discovered
+        if (/^UPDATE discovered SET status = 1, claimed_at = \? WHERE key = \? AND \(status = 0 OR \(status = 1 AND claimed_at < \?\)\)/i.test(normalized)) {
+          const [nowMs, key, staleBefore] = bound;
+          const row = discovered.get(String(key));
+          if (row && (row.status === 0 || (row.status === 1 && row.claimed_at < Number(staleBefore)))) {
+            row.status = 1;
+            row.claimed_at = Number(nowMs);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE discovered SET status = 2, claimed_at = 0 WHERE key = \?/i.test(normalized)) {
+          const row = discovered.get(String(bound[0]));
+          if (row) {
+            row.status = 2;
+            row.claimed_at = 0;
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE discovered SET status = 0, claimed_at = 0 WHERE key = \?/i.test(normalized)) {
+          const row = discovered.get(String(bound[0]));
+          if (row) {
+            row.status = 0;
+            row.claimed_at = 0;
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE discovered SET status = 0, claimed_at = 0 WHERE status = 1/i.test(normalized)) {
+          let changed = 0;
+          for (const row of discovered.values()) {
+            if (row.status === 1) {
+              row.status = 0;
+              row.claimed_at = 0;
+              changed++;
+            }
+          }
+          return makeResult([], changed);
         }
 
         if (/^INSERT OR REPLACE INTO titles/i.test(normalized)) {
@@ -400,7 +651,7 @@ export function createMemoryStorage(): MemoryStorage {
             data: String(data),
             url,
           });
-          return makeResult([]);
+          return makeResult([], 1);
         }
 
         if (/^INSERT OR IGNORE INTO episodes/i.test(normalized)) {
@@ -416,10 +667,37 @@ export function createMemoryStorage(): MemoryStorage {
               number: Number(number),
               fetched: 0,
               server_count: 0,
+              claimed_at: 0,
               data: String(data),
             });
+            return makeResult([], 1);
           }
-          return makeResult([]);
+          return makeResult([], 0);
+        }
+
+        // Atomic claim / complete / release on episodes
+        if (/^UPDATE episodes SET fetched = 2, claimed_at = \? WHERE id = \? AND \(fetched = 0 OR \(fetched = 2 AND claimed_at < \?\)\)/i.test(normalized)) {
+          const [nowMs, id, staleBefore] = bound;
+          const ep = episodes.get(Number(id));
+          if (ep && (ep.fetched === 0 || (ep.fetched === 2 && ep.claimed_at < Number(staleBefore)))) {
+            ep.fetched = 2;
+            ep.claimed_at = Number(nowMs);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE episodes SET data = \?, fetched = 1, server_count = \?, claimed_at = 0 WHERE id = \?/i.test(normalized)) {
+          const [data, server_count, id] = bound;
+          const ep = episodes.get(Number(id));
+          if (ep) {
+            ep.data = String(data);
+            ep.fetched = 1;
+            ep.server_count = Number(server_count ?? 0);
+            ep.claimed_at = 0;
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
         }
 
         if (/^UPDATE episodes SET data = \?, fetched = 1, server_count = \? WHERE id = \?/i.test(normalized)) {
@@ -429,8 +707,41 @@ export function createMemoryStorage(): MemoryStorage {
             ep.data = String(data);
             ep.fetched = 1;
             ep.server_count = Number(server_count ?? 0);
+            return makeResult([], 1);
           }
-          return makeResult([]);
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE episodes SET fetched = 1, claimed_at = 0 WHERE id = \?/i.test(normalized)) {
+          const ep = episodes.get(Number(bound[0]));
+          if (ep) {
+            ep.fetched = 1;
+            ep.claimed_at = 0;
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE episodes SET fetched = 0, claimed_at = 0 WHERE id = \?/i.test(normalized)) {
+          const ep = episodes.get(Number(bound[0]));
+          if (ep) {
+            ep.fetched = 0;
+            ep.claimed_at = 0;
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
+        }
+
+        if (/^UPDATE episodes SET fetched = 0, claimed_at = 0 WHERE fetched = 2/i.test(normalized)) {
+          let changed = 0;
+          for (const ep of episodes.values()) {
+            if (ep.fetched === 2) {
+              ep.fetched = 0;
+              ep.claimed_at = 0;
+              changed++;
+            }
+          }
+          return makeResult([], changed);
         }
 
         if (/^INSERT INTO episodes \(title_key, season, number, fetched, server_count, data\) VALUES \(\?, \?, \?, 1, \?, \?\) ON CONFLICT/i.test(normalized)) {
@@ -444,6 +755,7 @@ export function createMemoryStorage(): MemoryStorage {
           if (existing) {
             existing.fetched = 1;
             existing.server_count = Number(server_count ?? 0);
+            existing.claimed_at = 0;
             existing.data = String(data);
           } else {
             const uniq = `${tk}:${s}:${n}`;
@@ -456,10 +768,11 @@ export function createMemoryStorage(): MemoryStorage {
               number: n,
               fetched: 1,
               server_count: Number(server_count ?? 0),
+              claimed_at: 0,
               data: String(data),
             });
           }
-          return makeResult([]);
+          return makeResult([], 1);
         }
 
         if (/^UPDATE titles SET data = \?, server_count = \? WHERE key = \?/i.test(normalized)) {
@@ -468,38 +781,45 @@ export function createMemoryStorage(): MemoryStorage {
           if (found) {
             found.data = String(data);
             found.server_count = Number(server_count ?? 0);
+            return makeResult([], 1);
           }
-          return makeResult([]);
+          return makeResult([], 0);
         }
 
         if (/^UPDATE titles SET data = \? WHERE key = \?/i.test(normalized)) {
           const [data, key] = bound;
           const found = titles.get(String(key));
-          if (found) found.data = String(data);
-          return makeResult([]);
+          if (found) {
+            found.data = String(data);
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
         }
 
         if (/^UPDATE episodes SET fetched = 1 WHERE id = \?/i.test(normalized)) {
           const ep = episodes.get(Number(bound[0]));
-          if (ep) ep.fetched = 1;
-          return makeResult([]);
+          if (ep) {
+            ep.fetched = 1;
+            return makeResult([], 1);
+          }
+          return makeResult([], 0);
         }
 
         if (/^DELETE FROM discovered$/i.test(normalized)) {
           discovered.clear();
-          return makeResult([]);
+          return makeResult([], 1);
         }
 
         if (/^DELETE FROM titles$/i.test(normalized)) {
           titles.clear();
-          return makeResult([]);
+          return makeResult([], 1);
         }
 
         if (/^DELETE FROM episodes$/i.test(normalized)) {
           episodes.clear();
           episodeKeys.clear();
           nextEpisodeId = 1;
-          return makeResult([]);
+          return makeResult([], 1);
         }
 
         return makeResult([]);

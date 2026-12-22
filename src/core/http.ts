@@ -1,4 +1,4 @@
-/** Cliente HTTP educado: concurrencia acotada, reintentos, Retry-After (segundos o fecha) y backoff. */
+/** Cliente HTTP rápido y resiliente: concurrencia acotada, presupuesto de subrequests/tiempo y backoff con jitter. */
 
 import {
   DEFAULT_CONCURRENCY,
@@ -9,9 +9,61 @@ import {
 
 const MAX_RETRY_WAIT_MS = 15_000;
 
+export interface FetchBudget {
+  readonly maxSubrequests: number;
+  readonly usedSubrequests: number;
+  readonly remainingSubrequests: number;
+  remainingMs(): number;
+  hasCapacity(minSubrequests?: number, minMs?: number): boolean;
+  tryConsume(): boolean;
+}
+
+export class BudgetExhaustedError extends Error {
+  constructor(message = 'Presupuesto del paso agotado') {
+    super(message);
+    this.name = 'BudgetExhaustedError';
+  }
+}
+
+/**
+ * Crea un presupuesto estricto de subrequests y tiempo de pared por invocación
+ * para impedir errores 503 (límite de 50 subrequests o timeout en Cloudflare Workers Free).
+ */
+export function createStepBudget(maxSubrequests = 40, maxDurationMs = 16_000): FetchBudget {
+  const startedAt = Date.now();
+  let used = 0;
+
+  return {
+    get maxSubrequests() {
+      return maxSubrequests;
+    },
+    get usedSubrequests() {
+      return used;
+    },
+    get remainingSubrequests() {
+      return Math.max(0, maxSubrequests - used);
+    },
+    remainingMs() {
+      return Math.max(0, maxDurationMs - (Date.now() - startedAt));
+    },
+    hasCapacity(minSubrequests = 1, minMs = 2_000) {
+      return (maxSubrequests - used) >= minSubrequests && this.remainingMs() >= minMs;
+    },
+    tryConsume() {
+      if (used >= maxSubrequests) return false;
+      if (this.remainingMs() <= 500) return false;
+      used++;
+      return true;
+    },
+  };
+}
+
 export interface RequestOptions {
   retries?: number;
   timeoutMs?: number;
+  retryBaseMs?: number;
+  maxRetryWaitMs?: number;
+  budget?: FetchBudget;
   headers?: Record<string, string>;
 }
 
@@ -31,17 +83,17 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseRetryAfterMs(header: string | null): number | null {
+function parseRetryAfterMs(header: string | null, capMs: number): number | null {
   if (!header) return null;
   const trimmed = header.trim();
   const seconds = Number(trimmed);
   if (Number.isFinite(seconds) && seconds > 0) {
-    return Math.min(seconds * 1000, MAX_RETRY_WAIT_MS);
+    return Math.min(seconds * 1000, capMs);
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
     const delta = dateMs - Date.now();
-    if (delta > 0) return Math.min(delta, MAX_RETRY_WAIT_MS);
+    if (delta > 0) return Math.min(delta, capMs);
   }
   return null;
 }
@@ -69,10 +121,13 @@ export async function mapLimit<T, R>(
   return results;
 }
 
-/** GET con reintentos en 408/425/429/5xx y backoff exponencial + jitter. */
+/** GET con reintentos en 408/425/429/5xx, control de presupuesto y backoff exponencial + jitter. */
 export async function fetchText(url: string, options: RequestOptions = {}): Promise<string> {
   const retries = options.retries ?? FETCH_RETRIES;
-  const timeoutMs = options.timeoutMs ?? 20_000;
+  const requestedTimeout = options.timeoutMs ?? 20_000;
+  const retryBaseMs = options.retryBaseMs ?? RETRY_BASE_MS;
+  const maxRetryWaitMs = options.maxRetryWaitMs ?? MAX_RETRY_WAIT_MS;
+  const budget = options.budget;
   const headers: Record<string, string> = {
     'User-Agent': USER_AGENT,
     Accept: 'text/html,application/json;q=0.9,*/*;q=0.8',
@@ -82,10 +137,19 @@ export async function fetchText(url: string, options: RequestOptions = {}): Prom
 
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (budget && !budget.tryConsume()) {
+      if (attempt === 0) throw new BudgetExhaustedError(`Presupuesto agotado antes de obtener ${url}`);
+      break;
+    }
+
+    const effectiveTimeout = budget
+      ? Math.min(requestedTimeout, Math.max(1_500, budget.remainingMs()))
+      : requestedTimeout;
+
     try {
       const response = await fetch(url, {
         headers,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(effectiveTimeout),
         redirect: 'follow',
       });
       if (response.ok) return await response.text();
@@ -96,14 +160,19 @@ export async function fetchText(url: string, options: RequestOptions = {}): Prom
       const error = new HttpError(`HTTP ${response.status} al obtener ${url}`, response.status, url);
       if (!retryable || attempt === retries) throw error;
       lastError = error;
-      const retryWait = parseRetryAfterMs(response.headers.get('Retry-After'));
-      const wait = retryWait ?? Math.min(RETRY_BASE_MS * 2 ** attempt + Math.random() * 150, MAX_RETRY_WAIT_MS);
+      if (budget && !budget.hasCapacity(1, 2_000)) throw error;
+      const retryWait = parseRetryAfterMs(response.headers.get('Retry-After'), maxRetryWaitMs);
+      const rawWait = retryWait ?? Math.min(retryBaseMs * 2 ** attempt + Math.random() * 120, maxRetryWaitMs);
+      const wait = budget ? Math.min(rawWait, Math.max(50, budget.remainingMs() - 1_500)) : rawWait;
       await sleep(wait);
     } catch (error) {
+      if (error instanceof BudgetExhaustedError) throw error;
       if (error instanceof HttpError) throw error;
       lastError = error;
       if (attempt === retries) break;
-      const wait = Math.min(RETRY_BASE_MS * 2 ** attempt + Math.random() * 150, MAX_RETRY_WAIT_MS);
+      if (budget && !budget.hasCapacity(1, 2_000)) break;
+      const rawWait = Math.min(retryBaseMs * 2 ** attempt + Math.random() * 120, maxRetryWaitMs);
+      const wait = budget ? Math.min(rawWait, Math.max(50, budget.remainingMs() - 1_500)) : rawWait;
       await sleep(wait);
     }
   }

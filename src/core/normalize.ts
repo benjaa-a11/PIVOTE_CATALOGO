@@ -120,7 +120,7 @@ export function sortTitles(titles: Title[]): Title[] {
 export function buildCatalog(
   entries: CatalogEntry[],
   options: {
-    mode: 'full' | 'lite';
+    mode: 'full' | 'lite' | 'fast';
     startedAt: string;
     errors?: number;
   },

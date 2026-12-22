@@ -81,8 +81,24 @@ export const ADMIN_BODY = `
         <div class="panel">
           <div class="panel-head">
             <div>
-              <h2 class="panel-title">Control de scrape</h2>
-              <p class="panel-desc">El scrape nunca corre por cron: inicia, cancela o reanuda lotes directamente bajo demanda.</p>
+              <h2 class="panel-title">Extracción local (0 consumo Cloudflare)</h2>
+              <p class="panel-desc">Extrae el catálogo completo desde tu PC o GitHub Actions a máxima velocidad sin gastar límites de Cloudflare Workers, y publica directo a KV o importa <code class="inline-code">out/catalog.json</code> aquí.</p>
+            </div>
+            <div class="row">
+              <button type="button" class="btn btn-sm" id="copyLocalCliBtn">Copiar comandos</button>
+              <button type="button" class="btn btn-primary btn-sm" id="importFileBtn">Subir out/catalog.json</button>
+              <input type="file" id="importFileInput" accept=".json,application/json" hidden>
+            </div>
+          </div>
+          <pre class="code-box" id="localCliSnippet" style="max-height:175px"></pre>
+          <p id="importStatusLine" class="notice" style="margin-top:12px" hidden></p>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Control de scrape (en servidor)</h2>
+              <p class="panel-desc">Opcional para pruebas rápidas o lotes pequeños bajo demanda (sin cron). Para catálogos completos usa el comando local de arriba.</p>
             </div>
           </div>
 
@@ -93,12 +109,14 @@ export const ADMIN_BODY = `
               <div class="field-group">
                 <span class="field-label">Modo de extracción</span>
                 <div class="segmented" role="group" aria-label="Modo de extracción">
-                  <button type="button" class="seg-btn" id="modeFullBtn" data-mode="full" aria-pressed="true">full (con episodios)</button>
-                  <button type="button" class="seg-btn" id="modeLiteBtn" data-mode="lite" aria-pressed="false">lite (rápido)</button>
+                  <button type="button" class="seg-btn" id="modeFastBtn" data-mode="fast" aria-pressed="true">fast (ultra rápido)</button>
+                  <button type="button" class="seg-btn" id="modeLiteBtn" data-mode="lite" aria-pressed="false">lite (películas + srv)</button>
+                  <button type="button" class="seg-btn" id="modeFullBtn" data-mode="full" aria-pressed="false">full (todo + eps)</button>
                 </div>
                 <select id="mode" hidden aria-hidden="true">
-                  <option value="full" selected>full</option>
+                  <option value="fast" selected>fast</option>
                   <option value="lite">lite</option>
+                  <option value="full">full</option>
                 </select>
               </div>
 
@@ -113,7 +131,25 @@ export const ADMIN_BODY = `
                 </select>
               </div>
 
+              <div class="field-group">
+                <label class="field-label" for="concurrency">Carriles paralelos</label>
+                <select class="select" id="concurrency">
+                  <option value="1">1 carril (suave)</option>
+                  <option value="2">2 carriles</option>
+                  <option value="4" selected>4 carriles (turbo)</option>
+                  <option value="6">6 carriles (máximo)</option>
+                </select>
+              </div>
+
               <button type="button" class="btn btn-primary" id="start">Iniciar scrape</button>
+            </div>
+
+            <div class="row" style="margin-top:12px">
+              <label class="check-inline" for="incremental">
+                <input type="checkbox" id="incremental">
+                <span>Modo incremental (omitir títulos ya extraídos en D1)</span>
+              </label>
+              <span class="panel-desc" style="margin:0" id="modeHint">fast extrae fichas al máximo y descifra servidores reales al instante al consultar cada título o episodio.</span>
             </div>
 
             <div class="divider"></div>
@@ -177,7 +213,7 @@ export const ADMIN_BODY = `
                 <span class="job-metric-sub" id="jmDiscoveredSub">0 películas · 0 series</span>
               </div>
               <div class="job-metric">
-                <span class="job-metric-label">Avance procesado</span>
+                <span class="job-metric-label">Avance y velocidad</span>
                 <span class="job-metric-value" id="jmProcessed">0 títulos</span>
                 <span class="job-metric-sub" id="jmProcessedSub">0 episodios</span>
               </div>

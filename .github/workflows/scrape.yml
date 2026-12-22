@@ -1,0 +1,67 @@
+name: Scrape Catalog (0 Cloudflare Quota)
+
+# Ejecución 100% manual bajo demanda (nunca por cron).
+# Corre en los servidores gratuitos de GitHub Actions (sin límites de subrequests ni CPU 10 ms)
+# y sube el catálogo final directo a Cloudflare KV usando 0 peticiones del Worker.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modo de extracción'
+        required: true
+        default: 'fast'
+        type: choice
+        options:
+          - fast
+          - lite
+          - full
+      pages:
+        description: 'Límite de páginas por sección (0 = catálogo completo)'
+        required: false
+        default: '0'
+        type: string
+      concurrency:
+        description: 'Conexiones simultáneas adaptativas (1-40)'
+        required: false
+        default: '24'
+        type: string
+      publish_cloudflare:
+        description: 'Publicar resultado directo en Cloudflare KV (0 requests Worker)'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Ejecutar extracción local en runner de GitHub
+        run: |
+          node scripts/scrape.mjs \
+            --mode=${{ inputs.mode }} \
+            --pages=${{ inputs.pages }} \
+            --concurrency=${{ inputs.concurrency }}
+
+      - name: Publicar catálogo directo en Cloudflare KV (0 requests Worker)
+        if: inputs.publish_cloudflare == true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npm run publish:cf
+
+      - name: Guardar artefactos JSON descargables
+        uses: actions/upload-artifact@v4
+        with:
+          name: pivote-catalog-${{ inputs.mode }}
+          path: out/*.json
+          retention-days: 14

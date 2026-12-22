@@ -438,6 +438,25 @@ export const ADMIN_STYLES = `
     flex-wrap: wrap;
   }
 
+  .check-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .check-inline input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    margin: 0;
+  }
+
   /* Segmented controls (interactive filter buttons) */
   .segmented {
     display: inline-flex;

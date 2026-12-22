@@ -86,6 +86,10 @@ export interface GroupedServers {
 export interface ResolveServersOptions {
   referer?: string;
   fetchHtml?: (url: string, referer?: string) => Promise<string>;
+  budget?: import('./http.ts').FetchBudget;
+  retries?: number;
+  timeoutMs?: number;
+  wrapperCache?: Map<string, StreamServer[]>;
 }
 
 export interface ResolveServersResult {
@@ -372,8 +376,36 @@ export async function parseEmbed69Html(html: string): Promise<StreamServer[]> {
 }
 
 /**
+ * Elimina wrappers agregadores (p. ej. embed69.org) sin realizar peticiones externas,
+ * extrayendo el IMDb ID si existe y conservando únicamente servidores directos reales.
+ * Usado en modo `fast` (los servidores reales se descifran bajo demanda con caché en D1).
+ */
+export function stripAggregatorServers(rawServers: StreamServer[]): ResolveServersResult {
+  let imdbId: string | null = null;
+  const direct: StreamServer[] = [];
+  for (const srv of rawServers) {
+    if (!srv || typeof srv.url !== 'string') continue;
+    const rawUrl = srv.url.trim();
+    if (!/^https?:\/\//i.test(rawUrl)) continue;
+    if (!imdbId) {
+      const candidateImdb = extractImdbIdFromUrl(rawUrl);
+      if (candidateImdb) imdbId = candidateImdb;
+    }
+    if (!isEmbedAggregatorUrl(rawUrl)) {
+      direct.push({
+        ...srv,
+        url: rawUrl,
+        kind: srv.kind ?? 'stream',
+        host: srv.host ?? hostFromUrl(rawUrl),
+      });
+    }
+  }
+  return { servers: normalizeServerList(direct), imdbId };
+}
+
+/**
  * Resuelve cualquier lista de servidores extraída de Pelisplushd:
- * - Expande wrappers (embed69.org) en sus servidores reales descifrados.
+ * - Expande wrappers (embed69.org) en paralelo en sus servidores reales descifrados.
  * - Conserva servidores directos ya reales, enriqueciendo host/provider/kind.
  * - Nunca deja URLs wrapper (embed69.org) en el resultado final.
  */
@@ -383,12 +415,16 @@ export async function resolveServers(
 ): Promise<ResolveServersResult> {
   let imdbId: string | null = null;
   const collected: StreamServer[] = [];
-  const fetchedWrappers = new Set<string>();
+  const wrapperUrls: string[] = [];
+  const seenWrappers = new Set<string>();
   const referer = options.referer || `${SOURCE_ORIGIN}/`;
   const loadHtml = options.fetchHtml ?? (async (url: string, ref?: string) => (
     await fetchText(url, {
-      retries: 2,
-      timeoutMs: 12_000,
+      retries: options.retries ?? 1,
+      timeoutMs: options.timeoutMs ?? 8_000,
+      retryBaseMs: 250,
+      maxRetryWaitMs: 1_500,
+      budget: options.budget,
       headers: {
         Referer: ref || `${SOURCE_ORIGIN}/`,
       },
@@ -406,14 +442,9 @@ export async function resolveServers(
     }
 
     if (isEmbedAggregatorUrl(rawUrl)) {
-      if (fetchedWrappers.has(rawUrl)) continue;
-      fetchedWrappers.add(rawUrl);
-      try {
-        const html = await loadHtml(rawUrl, referer);
-        const expanded = await parseEmbed69Html(html);
-        collected.push(...expanded);
-      } catch (err) {
-        console.error(`resolver embed ${rawUrl}:`, err);
+      if (!seenWrappers.has(rawUrl)) {
+        seenWrappers.add(rawUrl);
+        wrapperUrls.push(rawUrl);
       }
     } else {
       collected.push({
@@ -422,6 +453,28 @@ export async function resolveServers(
         kind: srv.kind ?? 'stream',
         host: srv.host ?? hostFromUrl(rawUrl),
       });
+    }
+  }
+
+  if (wrapperUrls.length > 0) {
+    const expandedGroups = await Promise.all(wrapperUrls.map(async (rawUrl) => {
+      const cached = options.wrapperCache?.get(rawUrl);
+      if (cached) return cached;
+      try {
+        const html = await loadHtml(rawUrl, referer);
+        const expanded = await parseEmbed69Html(html);
+        options.wrapperCache?.set(rawUrl, expanded);
+        return expanded;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'BudgetExhaustedError') {
+          throw err;
+        }
+        console.error(`resolver embed ${rawUrl}:`, err);
+        return [] as StreamServer[];
+      }
+    }));
+    for (const group of expandedGroups) {
+      collected.push(...group);
     }
   }
 

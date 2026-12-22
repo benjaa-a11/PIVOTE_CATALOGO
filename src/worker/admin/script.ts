@@ -39,9 +39,15 @@ export const ADMIN_SCRIPT = `
     { path: '/api/file/manifest.json', desc: 'Manifiesto con tamaños y SHA-256' }
   ];
 
+  var MODE_HINTS = {
+    fast: 'fast extrae fichas al máximo y descifra servidores reales al instante al consultar cada título o episodio.',
+    lite: 'lite extrae fichas y descifra servidores reales de todas las películas (episodios bajo demanda con caché en D1).',
+    full: 'full extrae fichas, todos los episodios y descifra todos los servidores reales de películas y series.'
+  };
+
   var state = {
     view: 'overview',
-    mode: 'full',
+    mode: 'fast',
     jobId: null,
     activeJob: null,
     jobs: [],
@@ -65,7 +71,16 @@ export const ADMIN_SCRIPT = `
       loadingEpisodes: {}
     },
     lastApiJson: '',
-    drivingJobId: null
+    drivingJobId: null,
+    driver: {
+      runId: 0,
+      targetLanes: 4,
+      activeLanes: 1,
+      inFlight: 0,
+      startedAt: 0,
+      skippedTotal: 0,
+      throttled: false
+    }
   };
 
   var searchTimer = null;
@@ -231,18 +246,55 @@ export const ADMIN_SCRIPT = `
 
   /* ---- Selector de modo ---- */
   function setMode(mode) {
-    state.mode = mode === 'lite' ? 'lite' : 'full';
+    state.mode = (mode === 'lite' || mode === 'full') ? mode : 'fast';
     el('mode').value = state.mode;
-    el('modeFullBtn').setAttribute('aria-pressed', state.mode === 'full' ? 'true' : 'false');
+    el('modeFastBtn').setAttribute('aria-pressed', state.mode === 'fast' ? 'true' : 'false');
     el('modeLiteBtn').setAttribute('aria-pressed', state.mode === 'lite' ? 'true' : 'false');
+    el('modeFullBtn').setAttribute('aria-pressed', state.mode === 'full' ? 'true' : 'false');
+    var hint = el('modeHint');
+    if (hint) hint.textContent = MODE_HINTS[state.mode] || '';
   }
 
-  el('modeFullBtn').addEventListener('click', function() { setMode('full'); });
+  el('modeFastBtn').addEventListener('click', function() { setMode('fast'); });
   el('modeLiteBtn').addEventListener('click', function() { setMode('lite'); });
+  el('modeFullBtn').addEventListener('click', function() { setMode('full'); });
 
-  /* ---- Motor de pasos cliente (sin self-fetch en Cloudflare Workers) ---- */
+  /* ---- Motor paralelo adaptativo cliente (multi-carril + anti-503) ---- */
   function stopDriver() {
     state.drivingJobId = null;
+    state.driver.runId++;
+    state.driver.inFlight = 0;
+    state.driver.throttled = false;
+  }
+
+  function parseJsonResponse(r) {
+    return r.text().then(function(txt) {
+      var parsed = null;
+      try { parsed = txt ? JSON.parse(txt) : null; } catch (_) {}
+      if (!r.ok) {
+        var msg = (parsed && parsed.error) ? parsed.error : ('HTTP ' + r.status);
+        var err = new Error(msg);
+        err.status = r.status;
+        throw err;
+      }
+      if (!parsed || typeof parsed !== 'object') {
+        var parseErr = new Error('Respuesta no JSON (HTTP ' + r.status + ')');
+        parseErr.status = r.status || 503;
+        throw parseErr;
+      }
+      return parsed;
+    });
+  }
+
+  function fmtSeconds(sec) {
+    if (!isFinite(sec) || sec < 0) return '0 s';
+    var s = Math.round(sec);
+    if (s < 60) return s + ' s';
+    var m = Math.floor(s / 60);
+    var rem = s % 60;
+    if (m < 60) return m + 'm ' + rem + 's';
+    var h = Math.floor(m / 60);
+    return h + 'h ' + (m % 60) + 'm';
   }
 
   function fmtDuration(startIso, endIso) {
@@ -250,11 +302,58 @@ export const ADMIN_SCRIPT = `
     var start = new Date(startIso).getTime();
     var end = endIso ? new Date(endIso).getTime() : Date.now();
     if (!isFinite(start) || !isFinite(end) || end < start) return '0 s';
-    var sec = Math.round((end - start) / 1000);
-    if (sec < 60) return sec + ' s';
-    var min = Math.floor(sec / 60);
-    var rem = sec % 60;
-    return min + 'm ' + rem + 's';
+    return fmtSeconds((end - start) / 1000);
+  }
+
+  function computeThroughput(job) {
+    if (!job || !job.startedAt) return { rateText: '', etaText: '' };
+    var startMs = new Date(job.startedAt).getTime();
+    var endMs = job.finished ? new Date(job.updatedAt).getTime() : Date.now();
+    var elapsedSec = Math.max(0.5, (endMs - startMs) / 1000);
+
+    if (job.phase === 'discover' && job.pages) {
+      var doneP = job.pages.done || (Math.min(job.pages.movie, job.pages.maxMovie) + Math.min(job.pages.series, job.pages.maxSeries));
+      var maxP = job.pages.maxMovie + job.pages.maxSeries;
+      if (doneP > 0) {
+        var pRate = doneP / elapsedSec;
+        var pEta = maxP > doneP ? ((maxP - doneP) / pRate) : 0;
+        return {
+          rateText: pRate.toFixed(1) + ' págs/s',
+          etaText: pEta > 1 ? ('ETA ~' + fmtSeconds(pEta)) : ''
+        };
+      }
+    }
+    if (job.phase === 'enrichTitles' && job.processed) {
+      var proc = job.processed.titles || 0;
+      var total = (job.discovered ? (job.discovered.movies + job.discovered.series) : 0);
+      if (proc > 0) {
+        var tRate = proc / elapsedSec;
+        var tEta = total > proc ? ((total - proc) / tRate) : 0;
+        return {
+          rateText: tRate.toFixed(1) + ' títulos/s',
+          etaText: tEta > 1 ? ('ETA ~' + fmtSeconds(tEta)) : ''
+        };
+      }
+    }
+    if (job.phase === 'enrichEpisodes' && job.processed) {
+      var eps = job.processed.episodes || 0;
+      var totEps = job.processed.totalEpisodes || 0;
+      if (eps > 0) {
+        var eRate = eps / elapsedSec;
+        var eEta = totEps > eps ? ((totEps - eps) / eRate) : 0;
+        return {
+          rateText: eRate.toFixed(1) + ' eps/s',
+          etaText: eEta > 1 ? ('ETA ~' + fmtSeconds(eEta)) : ''
+        };
+      }
+    }
+    if (job.phase === 'done' && job.processed && job.processed.titles > 0) {
+      return {
+        rateText: (job.processed.titles / elapsedSec).toFixed(1) + ' títulos/s',
+        etaText: ''
+      };
+    }
+    return { rateText: '', etaText: '' };
   }
 
   function computeProgress(job) {
@@ -269,27 +368,33 @@ export const ADMIN_SCRIPT = `
     var totalDisc = (job.discovered ? (job.discovered.movies + job.discovered.series) : 0);
     var maxPages = (job.pages ? (job.pages.maxMovie + job.pages.maxSeries) : 0);
     var donePages = job.pages
-      ? (Math.min(job.pages.movie, job.pages.maxMovie) + Math.min(job.pages.series, job.pages.maxSeries))
+      ? (job.pages.done || (Math.min(job.pages.movie, job.pages.maxMovie) + Math.min(job.pages.series, job.pages.maxSeries)))
       : 0;
+    var perf = computeThroughput(job);
+    var suffix = (perf.rateText ? (' · ' + perf.rateText) : '') + (perf.etaText ? (' · ' + perf.etaText) : '');
 
     if (job.phase === 'discover') {
-      if (maxPages <= 0) return { pct: 8, label: 'Descubriendo listados de películas y series…' };
-      var p = Math.min(25, Math.max(8, Math.round((donePages / maxPages) * 25)));
-      return { pct: p, label: 'Descubriendo listados (' + fmtNum(donePages) + '/' + fmtNum(maxPages) + ' páginas)…' };
+      if (maxPages <= 0) return { pct: 5, label: 'Descubriendo listados de películas y series…' };
+      var p = Math.min(25, Math.max(6, Math.round((donePages / maxPages) * 25)));
+      return { pct: p, label: 'Descubriendo listados (' + fmtNum(donePages) + '/' + fmtNum(maxPages) + ' páginas)' + suffix };
     }
     if (job.phase === 'enrichTitles') {
       var proc = job.processed ? job.processed.titles : 0;
-      var span = job.mode === 'lite' ? 65 : 40;
+      var span = job.mode === 'full' ? 40 : 65;
       var ratio = totalDisc > 0 ? Math.min(1, proc / totalDisc) : 0.2;
       var pct = Math.min(25 + span, 25 + Math.round(ratio * span));
-      return { pct: pct, label: 'Extrayendo fichas (' + fmtNum(proc) + ' de ' + fmtNum(totalDisc) + ' títulos)…' };
+      return { pct: pct, label: 'Extrayendo fichas (' + fmtNum(proc) + ' de ' + fmtNum(totalDisc) + ')' + suffix };
     }
     if (job.phase === 'enrichEpisodes') {
       var eps = job.processed ? job.processed.episodes : 0;
-      return { pct: 80, label: 'Extrayendo servidores de episodios (' + fmtNum(eps) + ' procesados)…' };
+      var totEps = job.processed ? (job.processed.totalEpisodes || 0) : 0;
+      var epRatio = totEps > 0 ? Math.min(1, eps / totEps) : 0.5;
+      var epPct = Math.min(92, 65 + Math.round(epRatio * 27));
+      var epTxt = totEps > 0 ? (fmtNum(eps) + ' de ' + fmtNum(totEps)) : (fmtNum(eps) + ' procesados');
+      return { pct: epPct, label: 'Extrayendo servidores de episodios (' + epTxt + ')' + suffix };
     }
     if (job.phase === 'assemble') {
-      return { pct: 94, label: 'Ensamblando y publicando artefactos del catálogo…' };
+      return { pct: 95, label: 'Ensamblando y publicando artefactos del catálogo…' };
     }
     return { pct: 10, label: 'En ejecución…' };
   }
@@ -307,9 +412,9 @@ export const ADMIN_SCRIPT = `
       var label = 'Pendiente';
 
       if (job) {
-        if (job.mode === 'lite' && phase === 'enrichEpisodes') {
+        if (job.mode !== 'full' && phase === 'enrichEpisodes') {
           stepState = 'pending';
-          label = 'Omitido (lite)';
+          label = 'Bajo demanda (' + job.mode + ')';
         } else if (job.phase === 'done') {
           stepState = 'done';
           label = 'Completado';
@@ -357,12 +462,18 @@ export const ADMIN_SCRIPT = `
     var statusText = STATUS_LABELS[job.status] || job.status;
     var stClass = 'state-' + (job.status || 'idle');
     var scopeText = job.pageLimit ? ('Límite ' + job.pageLimit + ' pág/sección') : 'Catálogo completo';
+    var isDriving = state.drivingJobId === job.jobId;
+    var lanesTag = isDriving
+      ? (' · ' + state.driver.activeLanes + '/' + state.driver.targetLanes + ' carriles' + (state.driver.throttled ? ' (auto-regulado)' : ''))
+      : '';
 
     el('jobSummaryLine').innerHTML =
       '<span class="' + stClass + '">' + esc(statusText) + '</span>' +
       ' · Fase: <strong>' + esc(phaseText) + '</strong>' +
       ' · Modo <span class="mono">' + esc(job.mode) + '</span>' +
-      ' · ' + esc(scopeText);
+      (job.incremental ? ' · Incremental' : '') +
+      ' · ' + esc(scopeText) +
+      esc(lanesTag);
 
     var prog = computeProgress(job);
     el('jobProgressWrap').hidden = false;
@@ -384,19 +495,33 @@ export const ADMIN_SCRIPT = `
     var pSer = job.pages ? Math.min(job.pages.series, job.pages.maxSeries) : 0;
     var maxMov = job.pages ? job.pages.maxMovie : 0;
     var maxSer = job.pages ? job.pages.maxSeries : 0;
+    var doneP = job.pages ? (job.pages.done || (pMov + pSer)) : 0;
     var discMov = job.discovered ? job.discovered.movies : 0;
     var discSer = job.discovered ? job.discovered.series : 0;
     var procTit = job.processed ? job.processed.titles : 0;
     var procEp = job.processed ? job.processed.episodes : 0;
+    var totEp = job.processed ? (job.processed.totalEpisodes || 0) : 0;
     var totalDisc = discMov + discSer;
+    var perf = computeThroughput(job);
 
     el('jobMetricsGrid').hidden = false;
-    el('jmPages').textContent = (maxMov || maxSer) ? (fmtNum(pMov + pSer) + ' / ' + fmtNum(maxMov + maxSer)) : 'Iniciando…';
+    el('jmPages').textContent = (maxMov || maxSer) ? (fmtNum(Math.min(doneP, maxMov + maxSer)) + ' / ' + fmtNum(maxMov + maxSer)) : 'Iniciando…';
     el('jmPagesSub').textContent = 'Pel. ' + fmtNum(pMov) + '/' + fmtNum(maxMov) + ' · Ser. ' + fmtNum(pSer) + '/' + fmtNum(maxSer);
     el('jmDiscovered').textContent = fmtNum(totalDisc);
     el('jmDiscoveredSub').textContent = fmtNum(discMov) + ' películas · ' + fmtNum(discSer) + ' series';
     el('jmProcessed').textContent = fmtNum(procTit) + ' títulos';
-    el('jmProcessedSub').textContent = job.mode === 'lite' ? 'Episodios omitidos (lite)' : (fmtNum(procEp) + ' episodios enriquecidos');
+
+    var subParts = [];
+    if (perf.rateText) subParts.push(perf.rateText);
+    if (job.mode === 'full') {
+      subParts.push(totEp > 0 ? (fmtNum(procEp) + '/' + fmtNum(totEp) + ' eps') : (fmtNum(procEp) + ' eps'));
+    } else if (state.driver.skippedTotal > 0 && job.incremental) {
+      subParts.push(fmtNum(state.driver.skippedTotal) + ' omitidos');
+    } else {
+      subParts.push('Servidores bajo demanda');
+    }
+    el('jmProcessedSub').textContent = subParts.join(' · ');
+
     el('jmDuration').textContent = fmtDuration(job.startedAt, job.finished ? job.updatedAt : null);
     var errEl = el('jmErrorsSub');
     errEl.textContent = fmtNum(job.errors || 0) + (job.errors === 1 ? ' error' : ' errores');
@@ -406,76 +531,154 @@ export const ADMIN_SCRIPT = `
     el('jmIdLine').textContent = 'ID: ' + job.jobId;
     el('jmTimeLine').textContent = 'Iniciado ' + fmtDate(job.startedAt) + ' · Actualizado ' + fmtDate(job.updatedAt);
 
-    var isDriving = state.drivingJobId === job.jobId;
     el('stepNowBtn').hidden = !(job.status === 'running' && !isDriving);
     el('cancelBtn').hidden = job.status !== 'running';
     el('resumeBtn').hidden = !(job.phase === 'cancelled' || job.phase === 'error');
   }
 
+  function desiredLanesForJob(job, maxAllowed) {
+    if (!job) return 1;
+    if (job.phase === 'assemble') return 1;
+    if (job.phase === 'discover' && job.pages && (job.pages.maxMovie + job.pages.maxSeries) <= 0) {
+      return 1;
+    }
+    return Math.max(1, maxAllowed);
+  }
+
+  function isTransientError(err) {
+    var st = err && err.status;
+    if (!st) return true; // error de red o timeout
+    return st === 408 || st === 425 || st === 429 || (st >= 500 && st <= 526);
+  }
+
   function driveJob(jobId) {
     if (!jobId || state.drivingJobId === jobId) return;
+    var targetLanes = Math.max(1, Math.min(6, Number((el('concurrency') && el('concurrency').value) || 4)));
     state.drivingJobId = jobId;
+    var runId = ++state.driver.runId;
+    state.driver.targetLanes = targetLanes;
+    state.driver.activeLanes = 1;
+    state.driver.inFlight = 0;
+    state.driver.startedAt = Date.now();
+    state.driver.skippedTotal = 0;
+    state.driver.throttled = false;
+
     if (state.activeJob && state.activeJob.jobId === jobId) {
       el('stepNowBtn').hidden = true;
     }
 
     var consecutiveErrors = 0;
+    var cleanStreak = 0;
+    var finishedHandled = false;
 
-    function tick() {
-      if (state.drivingJobId !== jobId) return;
+    function maybeLaunchLanes() {
+      if (state.drivingJobId !== jobId || state.driver.runId !== runId || finishedHandled) return;
+      var cap = desiredLanesForJob(state.activeJob, state.driver.activeLanes);
+      while (state.driver.inFlight < cap) {
+        launchOne();
+      }
+    }
+
+    function finishJob(job) {
+      if (finishedHandled) return;
+      finishedHandled = true;
+      stopDriver();
+      renderJobPanel(job);
+      loadStatus();
+      loadJobsHistory();
+      if (job.phase === 'done') {
+        var total = job.meta && job.meta.counts ? job.meta.counts.total : (job.processed ? job.processed.titles : 0);
+        var dur = fmtDuration(job.startedAt, job.updatedAt);
+        showMsg('Scrape completado en ' + dur + ' (' + fmtNum(total) + ' títulos publicados).', 'ok');
+      } else if (job.phase === 'error') {
+        showMsg('El scrape se detuvo: ' + (job.lastError || 'error desconocido'), 'error');
+      }
+    }
+
+    function launchOne() {
+      if (state.drivingJobId !== jobId || state.driver.runId !== runId || finishedHandled) return;
+      state.driver.inFlight++;
+
       api('/api/scrape/' + encodeURIComponent(jobId) + '/step', { method: 'POST' })
-        .then(function(r) {
-          return r.json().then(function(j) {
-            if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-            return j;
-          });
-        })
+        .then(parseJsonResponse)
         .then(function(j) {
-          if (state.drivingJobId !== jobId) return;
+          state.driver.inFlight = Math.max(0, state.driver.inFlight - 1);
+          if (state.drivingJobId !== jobId || state.driver.runId !== runId || finishedHandled) return;
+
           consecutiveErrors = 0;
+          cleanStreak++;
+          if (j && j.metrics && j.metrics.skipped) {
+            state.driver.skippedTotal += j.metrics.skipped;
+          }
+
+          // Recuperación gradual de carriles tras pasos limpios.
+          if (state.driver.activeLanes < state.driver.targetLanes) {
+            var readyToFanOut = j && j.job && (
+              j.job.phase === 'enrichTitles' ||
+              j.job.phase === 'enrichEpisodes' ||
+              (j.job.phase === 'discover' && j.job.pages && (j.job.pages.maxMovie + j.job.pages.maxSeries) > 0)
+            );
+            if (readyToFanOut) {
+              if (!state.driver.throttled) {
+                state.driver.activeLanes = state.driver.targetLanes;
+              } else if (cleanStreak >= 4) {
+                state.driver.activeLanes = Math.min(state.driver.targetLanes, state.driver.activeLanes + 1);
+                cleanStreak = 0;
+                if (state.driver.activeLanes >= state.driver.targetLanes) {
+                  state.driver.throttled = false;
+                  showMsg('', '');
+                }
+              }
+            }
+          }
+
           if (j && j.job) {
             renderJobPanel(j.job);
             if (j.done || j.job.status !== 'running') {
-              stopDriver();
-              loadStatus();
-              loadJobsHistory();
-              if (j.job.phase === 'done') {
-                var total = j.job.meta && j.job.meta.counts ? j.job.meta.counts.total : (j.job.processed ? j.job.processed.titles : 0);
-                showMsg('Scrape completado correctamente (' + fmtNum(total) + ' títulos publicados).', 'ok');
-              } else if (j.job.phase === 'error') {
-                showMsg('El scrape se detuvo: ' + (j.job.lastError || 'error desconocido'), 'error');
-              }
+              finishJob(j.job);
               return;
             }
           }
-          setTimeout(tick, 120);
+
+          var delay = (j && j.busy) ? 240 : 0;
+          setTimeout(maybeLaunchLanes, delay);
         })
         .catch(function(err) {
-          if (state.drivingJobId !== jobId) return;
+          state.driver.inFlight = Math.max(0, state.driver.inFlight - 1);
+          if (state.drivingJobId !== jobId || state.driver.runId !== runId || finishedHandled) return;
+
           consecutiveErrors++;
-          if (consecutiveErrors <= 3) {
-            showMsg('Reintentando paso (' + consecutiveErrors + '/3): ' + err.message, 'warn');
-            setTimeout(tick, 900 * consecutiveErrors);
+          cleanStreak = 0;
+
+          if (isTransientError(err) && consecutiveErrors <= 15) {
+            if (state.driver.activeLanes > 1) {
+              state.driver.activeLanes = Math.max(1, Math.floor(state.driver.activeLanes / 2));
+              state.driver.throttled = true;
+            }
+            var waitMs = Math.min(10000, Math.round(700 * Math.pow(1.45, Math.min(consecutiveErrors - 1, 7)) + Math.random() * 350));
+            showMsg(
+              'Auto-regulando a ' + state.driver.activeLanes + ' carril(es) tras ' + err.message +
+              ' · reintento automático ' + consecutiveErrors + '/15 en ' + (waitMs / 1000).toFixed(1) + ' s…',
+              'warn'
+            );
+            if (state.activeJob) renderJobPanel(state.activeJob);
+            setTimeout(maybeLaunchLanes, waitMs);
             return;
           }
+
           stopDriver();
-          showMsg('Paso pausado por error de red: ' + err.message + '. Pulsa «Continuar» para seguir.', 'error');
+          showMsg('Paso pausado por error: ' + err.message + '. Pulsa «Continuar» para seguir sin perder progreso.', 'error');
           if (state.activeJob) renderJobPanel(state.activeJob);
         });
     }
 
-    tick();
+    maybeLaunchLanes();
   }
 
   function pollCurrentJob(autoDrive) {
     if (!state.jobId) return;
     api('/api/scrape/' + encodeURIComponent(state.jobId), { method: 'GET' })
-      .then(function(r) {
-        return r.json().then(function(j) {
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          return j;
-        });
-      })
+      .then(parseJsonResponse)
       .then(function(j) {
         if (!j || !j.job) return;
         renderJobPanel(j.job);
@@ -514,9 +717,10 @@ export const ADMIN_SCRIPT = `
       var stLabel = STATUS_LABELS[job.status] || job.status;
       var phLabel = PHASE_LABELS[job.phase] || job.phase;
       var canResume = job.phase === 'cancelled' || job.phase === 'error';
+      var modeTag = job.mode + (job.incremental ? '+inc' : '') + (job.pageLimit ? ' (' + job.pageLimit + 'p)' : '');
       return '<tr>' +
         '<td class="mono">' + esc(job.jobId) + '</td>' +
-        '<td>' + esc(job.mode) + (job.pageLimit ? ' (' + esc(job.pageLimit) + 'p)' : '') + '</td>' +
+        '<td>' + esc(modeTag) + '</td>' +
         '<td>' + esc(phLabel) + '</td>' +
         '<td><span class="' + stClass + '">' + esc(stLabel) + '</span></td>' +
         '<td class="col-num">' + fmtNum(job.processed ? job.processed.titles : 0) + '</td>' +
@@ -546,21 +750,18 @@ export const ADMIN_SCRIPT = `
     showMsg('', '');
     var mode = el('mode').value || state.mode;
     var pageLimit = Number(el('pageLimit').value || 0);
-    var payload = { mode: mode };
+    var incremental = Boolean(el('incremental') && el('incremental').checked);
+    var lanes = Number((el('concurrency') && el('concurrency').value) || 4);
+    var payload = { mode: mode, incremental: incremental };
     if (pageLimit > 0) payload.pageLimit = pageLimit;
 
     el('start').disabled = true;
     api('/api/scrape', { method: 'POST', body: JSON.stringify(payload) })
-      .then(function(r) {
-        return r.json().then(function(j) {
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          return j;
-        });
-      })
+      .then(parseJsonResponse)
       .then(function(j) {
         state.jobId = j.jobId;
         if (j.job) renderJobPanel(j.job);
-        showMsg('Scrape iniciado: extrayendo lotes paso a paso…', 'ok');
+        showMsg('Scrape iniciado (' + mode + (incremental ? ' incremental' : '') + ' · ' + lanes + ' carriles paralelos)…', 'ok');
         loadJobsHistory();
         loadStatus();
         driveJob(j.jobId);
@@ -1195,9 +1396,114 @@ export const ADMIN_SCRIPT = `
         '// Servidores reales de una película o episodio:\\n' +
         'const srv = await fetch("' + origin + '/api/title/movie/" + items[0].slug + "/servers").then(r => r.json());';
     }
+    var localEl = el('localCliSnippet');
+    if (localEl) {
+      localEl.textContent =
+        '# 1. Catálogo completo ultra rápido + publicar directo a Cloudflare KV (0 requests al Worker)\\n' +
+        'npm run scrape -- --mode=fast --publish=cf\\n' +
+        '# 2. Incluir servidores reales descifrados de todas las películas\\n' +
+        'npm run scrape -- --mode=lite --publish=cf\\n' +
+        '# 3. Actualizar solo títulos nuevos en segundos (incremental)\\n' +
+        'npm run scrape -- --mode=fast --incremental --publish=cf\\n' +
+        '# 4. O publicar un out/ ya generado hacia este servidor por HTTP\\n' +
+        'node scripts/publish-cf.mjs --dir=out --url=' + origin;
+    }
     el('curlSnippet').textContent =
       'JOB=$(curl -s -X POST ' + origin + '/api/scrape -H "Content-Type: application/json" -d \\'{"mode":"lite","pageLimit":1}\\' | jq -r .jobId)\\n' +
       'while [ "$(curl -s -X POST ' + origin + '/api/scrape/$JOB/step | jq -r .done)" != "true" ]; do sleep 0.2; done';
+  }
+
+  function setImportStatus(text, kind) {
+    var box = el('importStatusLine');
+    if (!box) return;
+    if (!text) {
+      box.hidden = true;
+      box.textContent = '';
+      box.className = 'notice';
+      return;
+    }
+    box.hidden = false;
+    box.textContent = text;
+    box.className = 'notice' + (kind ? ' ' + kind : '');
+  }
+
+  function handleCatalogFileImport(file) {
+    if (!file) return;
+    var btn = el('importFileBtn');
+    if (btn) btn.disabled = true;
+    setImportStatus('Leyendo ' + file.name + '…', '');
+
+    file.text()
+      .then(function(raw) {
+        var parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          throw new Error('JSON inválido: ' + err.message);
+        }
+
+        var titles = [];
+        if (Array.isArray(parsed.titles)) {
+          titles = parsed.titles;
+        } else {
+          if (Array.isArray(parsed.movies)) titles = titles.concat(parsed.movies);
+          if (Array.isArray(parsed.series)) titles = titles.concat(parsed.series);
+        }
+        if (!titles.length) {
+          throw new Error('El archivo no contiene películas ni series (movies/series/titles).');
+        }
+
+        var mode = (parsed.meta && parsed.meta.mode) || 'fast';
+        var chunkSize = 250;
+        var totalChunks = Math.ceil(titles.length / chunkSize);
+        var idx = 0;
+
+        function sendNext() {
+          var start = idx * chunkSize;
+          var batch = titles.slice(start, start + chunkSize);
+          var isFirst = idx === 0;
+          var isLast = idx === totalChunks - 1;
+          setImportStatus(
+            'Subiendo lote ' + (idx + 1) + '/' + totalChunks + ' (' + Math.min(start + batch.length, titles.length) + '/' + titles.length + ' títulos)…',
+            ''
+          );
+
+          return api('/api/import', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mode: mode,
+              reset: isFirst,
+              finalize: isLast,
+              titles: batch
+            })
+          })
+            .then(parseJsonResponse)
+            .then(function(res) {
+              idx++;
+              if (idx < totalChunks) return sendNext();
+              var c = res && res.meta && res.meta.counts;
+              setImportStatus(
+                'Catálogo importado correctamente: ' + titles.length + ' títulos publicados' +
+                (c ? ' (' + c.movies + ' películas, ' + c.series + ' series, ' + c.servers + ' servidores).' : '.'),
+                'ok'
+              );
+              loadStatus();
+              hydrateDynamicEndpoints();
+              if (state.view === 'explorer') loadExplorer();
+            });
+        }
+
+        return sendNext();
+      })
+      .catch(function(err) {
+        setImportStatus('Error al importar catálogo: ' + (err && err.message ? err.message : String(err)), 'error');
+      })
+      .finally(function() {
+        if (btn) btn.disabled = false;
+        var inp = el('importFileInput');
+        if (inp) inp.value = '';
+      });
   }
 
   function hydrateDynamicEndpoints() {
@@ -1273,6 +1579,23 @@ export const ADMIN_SCRIPT = `
   el('copyApiRespBtn').addEventListener('click', function() {
     if (state.lastApiJson) copyText(state.lastApiJson, this);
   });
+
+  if (el('copyLocalCliBtn')) {
+    el('copyLocalCliBtn').addEventListener('click', function() {
+      copyText(el('localCliSnippet').textContent, this);
+    });
+  }
+
+  if (el('importFileBtn') && el('importFileInput')) {
+    el('importFileBtn').addEventListener('click', function() {
+      el('importFileInput').click();
+    });
+    el('importFileInput').addEventListener('change', function() {
+      if (this.files && this.files[0]) {
+        handleCatalogFileImport(this.files[0]);
+      }
+    });
+  }
 
   if (el('copyFetchBtn')) {
     el('copyFetchBtn').addEventListener('click', function() {

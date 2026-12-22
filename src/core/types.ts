@@ -127,13 +127,15 @@ export interface TitleStub {
   poster: string | null;
 }
 
+export type ScrapeMode = 'full' | 'lite' | 'fast';
+
 export interface CatalogMeta {
   schema: string;
   source: string;
   generatedAt: string;
   finishedAt: string | null;
   durationMs: number | null;
-  mode: 'full' | 'lite';
+  mode: ScrapeMode;
   counts: {
     movies: number;
     series: number;

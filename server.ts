@@ -12,13 +12,15 @@ import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { handleRequest } from './src/worker/api.ts';
 import type { Env } from './src/worker/env.ts';
-import { publishCatalog } from './src/worker/engine.ts';
+import { importCatalogBatch, publishCatalog } from './src/worker/engine.ts';
 import { parseDetail, parseEpisodePayload, parseListPage } from './src/core/parse.ts';
 import { buildCatalog, type CatalogEntry } from './src/core/normalize.ts';
 import { createExecutionContext, createMemoryStorage } from './src/node/memory-storage.ts';
+import type { Catalog } from './src/core/types.ts';
 
 const gzipAsync = promisify(zlib.gzip);
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MAX_IMPORT_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB para POST /api/import
 const GZIP_MIN_BYTES = 2048;
 
 function acceptsGzip(header: string | string[] | undefined): boolean {
@@ -177,13 +179,15 @@ export function createAppServer(options?: {
 
       let body: Uint8Array | undefined;
       if (method !== 'GET' && method !== 'HEAD') {
+        const isImportPath = new URL(requestUrl).pathname.replace(/\/+$/, '') === '/api/import';
+        const bodyLimit = isImportPath ? MAX_IMPORT_BODY_BYTES : MAX_BODY_BYTES;
         const chunks: Buffer[] = [];
         let totalBytes = 0;
         let tooLarge = false;
         for await (const chunk of req) {
           const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
           totalBytes += buf.length;
-          if (totalBytes > MAX_BODY_BYTES) {
+          if (totalBytes > bodyLimit) {
             tooLarge = true;
             break;
           }
@@ -197,7 +201,12 @@ export function createAppServer(options?: {
           res.setHeader('Access-Control-Allow-Origin', '*');
           res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
           res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-          res.end(JSON.stringify({ ok: false, error: 'Cuerpo demasiado grande (máximo 1 MiB).' }));
+          res.end(JSON.stringify({
+            ok: false,
+            error: isImportPath
+              ? 'Lote de importación demasiado grande (máximo 16 MiB por lote).'
+              : 'Cuerpo demasiado grande (máximo 1 MiB).',
+          }));
           req.resume();
           return;
         }
@@ -288,7 +297,31 @@ if (isMain) {
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
 
-  if (process.env.SEED_FIXTURES !== '0') {
+  const localOutCatalog = path.join(cwd, 'out', 'catalog.json');
+  if (fs.existsSync(localOutCatalog)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(localOutCatalog, 'utf8')) as Partial<Catalog>;
+      const all = [...(parsed.movies ?? []), ...(parsed.series ?? [])];
+      if (all.length > 0) {
+        importCatalogBatch(env, {
+          mode: parsed.meta?.mode ?? 'fast',
+          startedAt: parsed.meta?.generatedAt,
+          errors: parsed.meta?.errors ?? 0,
+          reset: true,
+          finalize: true,
+          titles: all,
+        })
+          .then((res) => {
+            console.log(`[Pivote Catalog API] Loaded ${res.imported} titles from out/catalog.json`);
+          })
+          .catch((err) => {
+            console.warn('[Pivote Catalog API] Failed to load out/catalog.json:', err);
+          });
+      }
+    } catch (err) {
+      console.warn('[Pivote Catalog API] Invalid out/catalog.json:', err);
+    }
+  } else if (process.env.SEED_FIXTURES !== '0') {
     seedCatalogFromFixtures(env)
       .then((count) => {
         if (count > 0) console.log(`[Pivote Catalog API] Loaded ${count} fixture titles into memory cache`);
