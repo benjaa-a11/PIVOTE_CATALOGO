@@ -33,6 +33,8 @@ export interface LocalScrapeOptions {
   pages?: number;
   concurrency?: number;
   incremental?: boolean;
+  /** Reintentar también títulos/episodios que quedaron sin servidores (404 previo) en modo incremental. */
+  retryEmpty?: boolean;
   resume?: boolean;
   outDir: string;
   cacheDir?: string;
@@ -44,6 +46,7 @@ export interface LocalScrapeProgress {
   done: number;
   total: number;
   errors: number;
+  notFoundWrappers?: number;
   skipped: number;
   ratePerSec: number;
   activeConcurrency: number;
@@ -61,6 +64,7 @@ export interface LocalScrapeResult {
     skippedTitles: number;
     fetchedTitles: number;
     fetchedEpisodes: number;
+    notFoundWrappers: number;
     errors: number;
     durationMs: number;
   };
@@ -83,22 +87,30 @@ function hasResolvedRealServers(servers: StreamServer[] | undefined): boolean {
     && servers.every((s) => Boolean(s?.url) && !isEmbedAggregatorUrl(s.url));
 }
 
-function canReuseTitle(existing: Title, mode: ScrapeMode): boolean {
+function canReuseTitle(
+  existing: Title,
+  mode: ScrapeMode,
+  prevMode: ScrapeMode | null,
+  retryEmpty: boolean,
+): boolean {
   if (mode === 'fast') return true;
   if (existing.type === 'movie') {
-    return hasResolvedRealServers(existing.servers);
+    if (hasResolvedRealServers(existing.servers)) return true;
+    // Si el catálogo previo ya se extrajo en lite/full y no se pidió --retry-empty, no reintentar 404s muertos.
+    if (!retryEmpty && (prevMode === 'lite' || prevMode === 'full')) return true;
+    return false;
   }
   if (mode === 'lite') return true;
-  // En modo full, la serie es reutilizable si todos sus episodios ya tienen servidores resueltos o no tiene episodios.
   const eps = existing.seasons.flatMap((s) => s.episodes);
   if (eps.length === 0) return true;
+  if (!retryEmpty && prevMode === 'full') return true;
   return eps.some((e) => hasResolvedRealServers(e.servers));
 }
 
 /**
- * Ejecuta tareas con concurrencia adaptativa:
- * ante 429/503 del origen reduce temporalmente la concurrencia activa y aplica una breve pausa;
- * tras una racha limpia vuelve a escalar hasta `maxConcurrency`.
+ * Ejecuta tareas con concurrencia adaptativa y reintento ante errores transitorios:
+ * ante 429/503 del origen reduce temporalmente la concurrencia activa, aplica pausa
+ * y reintenta la tarea 1 vez antes de fallar; tras una racha limpia vuelve a escalar.
  */
 export async function mapAdaptive<T, R>(
   items: readonly T[],
@@ -107,12 +119,13 @@ export async function mapAdaptive<T, R>(
   options?: {
     onItemDone?: (done: number, total: number, activeConcurrency: number) => void;
     onThrottle?: (activeConcurrency: number, err: unknown) => void;
+    onError?: (err: unknown, index: number) => R;
   },
 ): Promise<R[]> {
   if (items.length === 0) return [];
   const cap = Math.max(1, Math.min(maxConcurrency, items.length));
   const results = new Array<R>(items.length);
-  let nextIndex = 0;
+  const queue: Array<{ idx: number; attempts: number }> = items.map((_, idx) => ({ idx, attempts: 0 }));
   let completed = 0;
   let targetConcurrency = cap;
   let inFlight = 0;
@@ -132,22 +145,24 @@ export async function mapAdaptive<T, R>(
 
       const now = Date.now();
       if (cooldownUntil > now) {
-        setTimeout(schedule, Math.min(250, cooldownUntil - now));
+        setTimeout(schedule, Math.min(300, cooldownUntil - now));
         return;
       }
 
-      while (inFlight < targetConcurrency && nextIndex < items.length) {
-        const idx = nextIndex++;
+      while (inFlight < targetConcurrency && queue.length > 0) {
+        const job = queue.shift()!;
         inFlight++;
         Promise.resolve()
-          .then(() => task(items[idx]!, idx))
+          .then(() => task(items[job.idx]!, job.idx))
           .then((res) => {
-            results[idx] = res;
+            results[job.idx] = res;
+            completed++;
             cleanStreak++;
             if (targetConcurrency < cap && cleanStreak >= Math.max(8, targetConcurrency * 2)) {
               targetConcurrency = Math.min(cap, targetConcurrency + 1);
               cleanStreak = 0;
             }
+            options?.onItemDone?.(completed, items.length, targetConcurrency);
           })
           .catch((err) => {
             if (isTransientHttpError(err)) {
@@ -155,10 +170,19 @@ export async function mapAdaptive<T, R>(
               if (targetConcurrency > 2) {
                 targetConcurrency = Math.max(2, Math.floor(targetConcurrency / 2));
               }
-              cooldownUntil = Date.now() + 450;
+              cooldownUntil = Date.now() + 700;
               options?.onThrottle?.(targetConcurrency, err);
+              if (job.attempts < 1) {
+                queue.push({ idx: job.idx, attempts: job.attempts + 1 });
+                return;
+              }
             }
-            // task normalmente captura sus propios errores; si escapa uno inesperado, fallar limpiamente.
+            if (options?.onError) {
+              results[job.idx] = options.onError(err, job.idx);
+              completed++;
+              options?.onItemDone?.(completed, items.length, targetConcurrency);
+              return;
+            }
             if (!settled) {
               settled = true;
               reject(err);
@@ -166,8 +190,6 @@ export async function mapAdaptive<T, R>(
           })
           .finally(() => {
             inFlight--;
-            completed++;
-            options?.onItemDone?.(completed, items.length, targetConcurrency);
             schedule();
           });
       }
@@ -177,11 +199,16 @@ export async function mapAdaptive<T, R>(
   });
 }
 
-async function loadExistingTitles(catalogPath: string): Promise<Map<string, Title>> {
+async function loadExistingTitles(catalogPath: string): Promise<{ titles: Map<string, Title>; mode: ScrapeMode | null }> {
   const map = new Map<string, Title>();
+  let mode: ScrapeMode | null = null;
   try {
     const raw = await fs.readFile(catalogPath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<Catalog>;
+    const rawMode = parsed.meta?.mode;
+    if (rawMode === 'fast' || rawMode === 'lite' || rawMode === 'full') {
+      mode = rawMode;
+    }
     for (const list of [parsed.movies ?? [], parsed.series ?? []]) {
       for (const item of list) {
         if (item && item.type && item.slug) {
@@ -192,7 +219,7 @@ async function loadExistingTitles(catalogPath: string): Promise<Map<string, Titl
   } catch {
     // Sin catálogo previo
   }
-  return map;
+  return { titles: map, mode };
 }
 
 async function loadCheckpointTitles(checkpointPath: string): Promise<Map<string, Title>> {
@@ -222,6 +249,7 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
   const maxConcurrency = Math.max(1, Math.min(40, Math.floor(options.concurrency ?? 20)));
   const pageLimit = options.pages && options.pages > 0 ? Math.floor(options.pages) : 0;
   const incremental = Boolean(options.incremental);
+  const retryEmpty = Boolean(options.retryEmpty);
   const resume = Boolean(options.resume);
   const outDir = path.resolve(options.outDir);
   const cacheDir = path.resolve(options.cacheDir ?? path.join(outDir, '.checkpoint'));
@@ -232,22 +260,36 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
 
   // Precargar títulos existentes (incremental y/o checkpoint de reanudación)
   const reusedMap = new Map<string, Title>();
+  const alreadyFullSeriesKeys = new Set<string>();
+  let prevCatalogMode: ScrapeMode | null = null;
   if (incremental) {
     const prev = await loadExistingTitles(path.join(outDir, 'catalog.json'));
-    for (const [k, v] of prev) {
-      if (canReuseTitle(v, mode)) reusedMap.set(k, v);
+    prevCatalogMode = prev.mode;
+    for (const [k, v] of prev.titles) {
+      if (canReuseTitle(v, mode, prevCatalogMode, retryEmpty)) {
+        reusedMap.set(k, v);
+        if (v.type === 'series' && prevCatalogMode === 'full' && !retryEmpty) {
+          alreadyFullSeriesKeys.add(k);
+        }
+      }
     }
   }
   if (resume) {
     const ckpt = await loadCheckpointTitles(checkpointPath);
     for (const [k, v] of ckpt) {
-      if (canReuseTitle(v, mode)) reusedMap.set(k, v);
+      if (canReuseTitle(v, mode, mode, retryEmpty)) {
+        reusedMap.set(k, v);
+        if (v.type === 'series' && mode === 'full' && !retryEmpty) {
+          alreadyFullSeriesKeys.add(k);
+        }
+      }
     }
   } else {
     await fs.rm(checkpointPath, { force: true }).catch(() => {});
   }
 
   let errors = 0;
+  let notFoundWrappers = 0;
 
   // FASE 1: Descubrir listados de películas y series en paralelo
   const discoverStart = Date.now();
@@ -386,47 +428,48 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
       pendingListings,
       maxConcurrency,
       async (listing) => {
-        try {
-          const html = await fetchText(listing.url, {
-            retries: 2,
-            timeoutMs: 10_000,
-            retryBaseMs: 250,
-            maxRetryWaitMs: 2_500,
-          });
-          const detail = parseDetail(html, listing.url);
-          if (detail.servers.length > 0) {
-            if (mode === 'fast') {
-              const stripped = stripAggregatorServers(detail.servers);
-              detail.servers = stripped.servers;
-              if (stripped.imdbId && !detail.imdbId) detail.imdbId = stripped.imdbId;
-            } else {
-              const resolved = await resolveServers(detail.servers, {
-                referer: listing.url,
-                retries: 2,
-                timeoutMs: 9_000,
-                wrapperCache,
-              });
-              detail.servers = resolved.servers;
-              if (resolved.imdbId && !detail.imdbId) detail.imdbId = resolved.imdbId;
-            }
+        const html = await fetchText(listing.url, {
+          retries: 2,
+          timeoutMs: 10_000,
+          retryBaseMs: 250,
+          maxRetryWaitMs: 2_500,
+        });
+        const detail = parseDetail(html, listing.url);
+        if (detail.servers.length > 0) {
+          if (mode === 'fast') {
+            const stripped = stripAggregatorServers(detail.servers);
+            detail.servers = stripped.servers;
+            if (stripped.imdbId && !detail.imdbId) detail.imdbId = stripped.imdbId;
+          } else {
+            const resolved = await resolveServers(detail.servers, {
+              referer: listing.url,
+              retries: 2,
+              timeoutMs: 9_000,
+              wrapperCache,
+              throwOnTransient: true,
+            });
+            detail.servers = resolved.servers;
+            if (resolved.notFoundWrappers) notFoundWrappers += resolved.notFoundWrappers;
+            if (resolved.imdbId && !detail.imdbId) detail.imdbId = resolved.imdbId;
           }
-          const title = makeTitle({ listing, detail }, new Date().toISOString());
-          const k = titleKey(title.type, title.slug);
-          finalTitles.set(k, title);
-          fetchedTitles++;
-          if (mode !== 'full' || title.type === 'movie') {
-            pendingWriteBuffer.push(`${JSON.stringify(title)}\n`);
-            if (pendingWriteBuffer.length >= 50) {
-              await flushCheckpoint();
-            }
-          }
-          return true;
-        } catch {
-          errors++;
-          return false;
         }
+        const title = makeTitle({ listing, detail }, new Date().toISOString());
+        const k = titleKey(title.type, title.slug);
+        finalTitles.set(k, title);
+        fetchedTitles++;
+        if (mode !== 'full' || title.type === 'movie') {
+          pendingWriteBuffer.push(`${JSON.stringify(title)}\n`);
+          if (pendingWriteBuffer.length >= 50) {
+            await flushCheckpoint();
+          }
+        }
+        return true;
       },
       {
+        onError: () => {
+          errors++;
+          return false;
+        },
         onItemDone: (done, _total, active) => {
           const overallDone = skippedTitles + done;
           if (done === pendingListings.length || done % 20 === 0) {
@@ -435,6 +478,7 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
               done: overallDone,
               total: allListings.length,
               errors,
+              notFoundWrappers,
               skipped: skippedTitles,
               ratePerSec: done / Math.max(0.2, (Date.now() - enrichStart) / 1000),
               activeConcurrency: active,
@@ -450,8 +494,10 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
   let fetchedEpisodes = 0;
   if (mode === 'full') {
     const epTasks: Array<{ seriesTitle: Title; seasonIndex: number; episodeIndex: number; ep: Episode }> = [];
-    for (const title of finalTitles.values()) {
+    for (const [k, title] of finalTitles.entries()) {
       if (title.type !== 'series') continue;
+      // En modo incremental desde un catálogo `full` previo, no re-consultar episodios ya revisados (404s muertos).
+      if (alreadyFullSeriesKeys.has(k)) continue;
       title.seasons.forEach((season, sIdx) => {
         season.episodes.forEach((ep, eIdx) => {
           if (!hasResolvedRealServers(ep.servers)) {
@@ -469,6 +515,7 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
         done: 0,
         total: epTasks.length,
         errors,
+        notFoundWrappers,
         skipped: 0,
         ratePerSec: 0,
         activeConcurrency: maxConcurrency,
@@ -480,48 +527,49 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
         async ({ seriesTitle, seasonIndex, episodeIndex, ep }) => {
           const baseUrl = seriesTitle.url.replace(/\/$/, '');
           const endpoint = `${baseUrl}/episodio/${ep.season}/${ep.number}`;
-          try {
-            const payload = await fetchJson<unknown>(endpoint, {
+          const payload = await fetchJson<unknown>(endpoint, {
+            retries: 2,
+            timeoutMs: 9_000,
+            retryBaseMs: 250,
+            maxRetryWaitMs: 2_500,
+          });
+          const extra = parseEpisodePayload(payload, seriesTitle.url);
+          if (!extra) return false;
+          const resolved = extra.servers.length > 0
+            ? await resolveServers(extra.servers, {
+              referer: seriesTitle.url,
               retries: 2,
               timeoutMs: 9_000,
-              retryBaseMs: 250,
-              maxRetryWaitMs: 2_500,
-            });
-            const extra = parseEpisodePayload(payload, seriesTitle.url);
-            if (!extra) return false;
-            const resolved = extra.servers.length > 0
-              ? await resolveServers(extra.servers, {
-                referer: seriesTitle.url,
-                retries: 2,
-                timeoutMs: 9_000,
-                wrapperCache,
-              })
-              : { servers: [], imdbId: extra.imdbId ?? null };
-            const merged: Episode = {
-              ...ep,
-              title: extra.title || ep.title,
-              description: extra.description ?? ep.description,
-              image: extra.image ?? ep.image,
-              duration: extra.duration ?? ep.duration,
-              premiere: extra.premiere || ep.premiere,
-              imdbId: resolved.imdbId ?? extra.imdbId ?? ep.imdbId ?? null,
-              servers: resolved.servers,
-              url: extra.url || ep.url,
-              hash: extra.hash || ep.hash,
-            };
-            seriesTitle.seasons[seasonIndex]!.episodes[episodeIndex] = merged;
-            if (!seriesTitle.imdbId && merged.imdbId) {
-              seriesTitle.imdbId = merged.imdbId;
-            }
-            touchedSeries.add(seriesTitle);
-            fetchedEpisodes++;
-            return true;
-          } catch {
-            errors++;
-            return false;
+              wrapperCache,
+              throwOnTransient: true,
+            })
+            : { servers: [], imdbId: extra.imdbId ?? null };
+          if (resolved.notFoundWrappers) notFoundWrappers += resolved.notFoundWrappers;
+          const merged: Episode = {
+            ...ep,
+            title: extra.title || ep.title,
+            description: extra.description ?? ep.description,
+            image: extra.image ?? ep.image,
+            duration: extra.duration ?? ep.duration,
+            premiere: extra.premiere || ep.premiere,
+            imdbId: resolved.imdbId ?? extra.imdbId ?? ep.imdbId ?? null,
+            servers: resolved.servers,
+            url: extra.url || ep.url,
+            hash: extra.hash || ep.hash,
+          };
+          seriesTitle.seasons[seasonIndex]!.episodes[episodeIndex] = merged;
+          if (!seriesTitle.imdbId && merged.imdbId) {
+            seriesTitle.imdbId = merged.imdbId;
           }
+          touchedSeries.add(seriesTitle);
+          fetchedEpisodes++;
+          return true;
         },
         {
+          onError: () => {
+            errors++;
+            return false;
+          },
           onItemDone: (done, total, active) => {
             if (done === total || done % 25 === 0) {
               options.onProgress?.({
@@ -529,6 +577,7 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
                 done,
                 total,
                 errors,
+                notFoundWrappers,
                 skipped: 0,
                 ratePerSec: done / Math.max(0.2, (Date.now() - epStart) / 1000),
                 activeConcurrency: active,
@@ -628,6 +677,7 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
     done: all.length,
     total: all.length,
     errors,
+    notFoundWrappers,
     skipped: skippedTitles,
     ratePerSec: all.length / Math.max(0.2, durationMs / 1000),
     activeConcurrency: maxConcurrency,
@@ -644,6 +694,7 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
       skippedTitles,
       fetchedTitles,
       fetchedEpisodes,
+      notFoundWrappers,
       errors,
       durationMs,
     },

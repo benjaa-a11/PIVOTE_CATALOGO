@@ -7,7 +7,7 @@
  */
 
 import { SOURCE_ORIGIN } from './config.ts';
-import { fetchText } from './http.ts';
+import { fetchText, HttpError } from './http.ts';
 import type { ServerKind, StreamServer } from './types.ts';
 
 const AGGREGATOR_HOST_RE = /(?:^|\.)(?:embed69|xupalace)\.[a-z]{2,}$/i;
@@ -90,11 +90,15 @@ export interface ResolveServersOptions {
   retries?: number;
   timeoutMs?: number;
   wrapperCache?: Map<string, StreamServer[]>;
+  /** Si es true, relanza errores transitorios (429/5xx/red) para que el llamador aplique backoff adaptativo. */
+  throwOnTransient?: boolean;
 }
 
 export interface ResolveServersResult {
   servers: StreamServer[];
   imdbId: string | null;
+  /** Cantidad de wrappers que devolvieron 404/410 (no disponibles en el agregador). */
+  notFoundWrappers?: number;
 }
 
 /** Detecta si una URL corresponde a un reproductor agregador/wrapper (p. ej. embed69.org). */
@@ -315,13 +319,56 @@ export function normalizeServerList(servers: StreamServer[]): StreamServer[] {
   return list.map((srv, idx) => ({ ...srv, order: idx + 1 }));
 }
 
+/** Extrae URLs reales incrustadas en <iframe> o go_to_player(...) de wrappers simples (p. ej. uqlink.php). */
+function extractDirectIframeServers(html: string): StreamServer[] {
+  const found: StreamServer[] = [];
+  let seq = 1;
+
+  // 1. <iframe ... src="https://..."> (excluyendo plantillas JS concatenadas como '+s+' y challenges CF)
+  const iframeRe = /<iframe\b[^>]*\bsrc\s*=\s*["'](https?:\/\/[^"'\s+<>]+)["']/gi;
+  let m: RegExpExecArray | null;
+  while ((m = iframeRe.exec(html)) !== null) {
+    const url = cleanDecodedUrl(m[1]);
+    if (!url || /\/cdn-cgi\//i.test(url)) continue;
+    const { provider, name } = normalizeProvider(null, url);
+    found.push({
+      name,
+      url,
+      order: seq++,
+      kind: 'stream',
+      host: hostFromUrl(url),
+      provider,
+    });
+  }
+
+  // 2. Llamadas explícitas go_to_player('https://...')
+  const goToRe = /go_to_player\(\s*['"](https?:\/\/[^'"]+)['"]\s*\)/gi;
+  while ((m = goToRe.exec(html)) !== null) {
+    const url = cleanDecodedUrl(m[1]);
+    if (!url || /\/cdn-cgi\//i.test(url)) continue;
+    const { provider, name } = normalizeProvider(null, url);
+    found.push({
+      name,
+      url,
+      order: seq++,
+      kind: 'stream',
+      host: hostFromUrl(url),
+      provider,
+    });
+  }
+
+  return normalizeServerList(found);
+}
+
 /**
- * Parsea y descifra el HTML de una página embed69.org/f/... devolviendo todos los
- * servidores reales de reproducción y descarga con idioma normalizado.
+ * Parsea y descifra el HTML de una página embed69.org (/f/... o /uqlink.php?id=...)
+ * devolviendo todos los servidores reales de reproducción y descarga con idioma normalizado.
  */
 export async function parseEmbed69Html(html: string): Promise<StreamServer[]> {
   const groups = extractJsonArrayAfter(html, /(?:let|const|var|window\.)\s*dataLink\s*=\s*\[/i) as RawLangGroup[] | null;
-  if (!groups || groups.length === 0) return [];
+  if (!groups || groups.length === 0) {
+    return extractDirectIframeServers(html);
+  }
 
   const challenge = /LINK_CHALLENGE\s*=\s*['"]([^'"]+)['"]/.exec(html)?.[1] ?? null;
   const salt = /LINK_SALT\s*=\s*['"]([^'"]+)['"]/.exec(html)?.[1] ?? null;
@@ -456,6 +503,8 @@ export async function resolveServers(
     }
   }
 
+  let notFoundWrappers = 0;
+
   if (wrapperUrls.length > 0) {
     const expandedGroups = await Promise.all(wrapperUrls.map(async (rawUrl) => {
       const cached = options.wrapperCache?.get(rawUrl);
@@ -469,7 +518,22 @@ export async function resolveServers(
         if (err instanceof Error && err.name === 'BudgetExhaustedError') {
           throw err;
         }
-        console.error(`resolver embed ${rawUrl}:`, err);
+        // 404 / 410 = el título/episodio no está publicado en el agregador (esperado, sin spam de stacktrace).
+        if (err instanceof HttpError && (err.status === 404 || err.status === 410)) {
+          notFoundWrappers++;
+          options.wrapperCache?.set(rawUrl, []);
+          return [] as StreamServer[];
+        }
+        const isTransient = !(err instanceof HttpError)
+          || err.status === 408
+          || err.status === 425
+          || err.status === 429
+          || err.status >= 500;
+        if (isTransient && options.throwOnTransient) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[servers] aviso al resolver ${rawUrl}: ${msg}`);
         return [] as StreamServer[];
       }
     }));
@@ -481,6 +545,7 @@ export async function resolveServers(
   return {
     servers: normalizeServerList(collected),
     imdbId,
+    ...(notFoundWrappers > 0 ? { notFoundWrappers } : {}),
   };
 }
 

@@ -181,6 +181,8 @@ export function buildIndex(catalog: Catalog): CatalogIndex {
     rating: t.rating.value,
     url: t.url,
     poster: t.images.poster,
+    genres: t.genres.map((g) => g.name),
+    ...(t.type === 'series' ? { seasonsCount: t.seasonsCount, episodesCount: t.episodesCount } : {}),
   }));
   return {
     meta: {

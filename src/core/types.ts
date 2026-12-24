@@ -125,6 +125,9 @@ export interface TitleStub {
   rating: number | null;
   url: string;
   poster: string | null;
+  genres?: string[];
+  seasonsCount?: number;
+  episodesCount?: number;
 }
 
 export type ScrapeMode = 'full' | 'lite' | 'fast';

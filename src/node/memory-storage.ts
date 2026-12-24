@@ -805,14 +805,37 @@ export function createMemoryStorage(): MemoryStorage {
           return makeResult([], 0);
         }
 
+        if (/^DELETE FROM discovered WHERE key = \?$/i.test(normalized)) {
+          const deleted = discovered.delete(String(bound[0])) ? 1 : 0;
+          return makeResult([], deleted);
+        }
+
         if (/^DELETE FROM discovered$/i.test(normalized)) {
           discovered.clear();
           return makeResult([], 1);
         }
 
+        if (/^DELETE FROM titles WHERE key = \?$/i.test(normalized)) {
+          const deleted = titles.delete(String(bound[0])) ? 1 : 0;
+          return makeResult([], deleted);
+        }
+
         if (/^DELETE FROM titles$/i.test(normalized)) {
           titles.clear();
           return makeResult([], 1);
+        }
+
+        if (/^DELETE FROM episodes WHERE title_key = \?$/i.test(normalized)) {
+          const tk = String(bound[0]);
+          let removed = 0;
+          for (const [id, ep] of [...episodes.entries()]) {
+            if (ep.title_key === tk) {
+              episodes.delete(id);
+              episodeKeys.delete(`${ep.title_key}:${ep.season}:${ep.number}`);
+              removed++;
+            }
+          }
+          return makeResult([], removed);
         }
 
         if (/^DELETE FROM episodes$/i.test(normalized)) {

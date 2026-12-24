@@ -7,6 +7,7 @@ import {
   parseEmbed69Html,
   resolveServers,
 } from '../src/core/servers.ts';
+import { HttpError } from '../src/core/http.ts';
 import { createAppServer } from '../server.ts';
 
 async function encryptEmbedLink(plainUrl, challenge, salt) {
@@ -254,3 +255,69 @@ test('API /api/title/movie/:slug/servers and /api/episode/:slug/:s/:e decrypt, c
   const badKind = await realFetch(`${base}/api/episode/test-series/1/1?kind=torrent`);
   assert.equal(badKind.status, 400);
 });
+
+test('parseEmbed69Html extracts real servers from uqlink.php iframe wrappers and ignores cdn-cgi', async () => {
+  const uqHtml = `<!doctype html><iframe src="https://uqload.vc/e/ymsseoenmkc4" referrerpolicy="no-referrer"></iframe><iframe src="https://embed69.org/cdn-cgi/challenge"></iframe>`;
+  const servers = await parseEmbed69Html(uqHtml);
+  assert.equal(servers.length, 1);
+  assert.equal(servers[0].url, 'https://uqload.vc/e/ymsseoenmkc4');
+  assert.equal(servers[0].provider, 'uqload');
+  assert.equal(servers[0].name, 'Uqload');
+});
+
+test('resolveServers caches 404 silently without console.error spam and propagates transient 503 when throwOnTransient is true', async () => {
+  const cache = new Map();
+  let calls404 = 0;
+  const origError = console.error;
+  const errLogs = [];
+  console.error = (...args) => errLogs.push(args.join(' '));
+  try {
+    const r1 = await resolveServers(
+      [{ name: 'Embed69', url: 'https://embed69.org/f/tt28441297-1x05/', order: 1 }],
+      {
+        wrapperCache: cache,
+        throwOnTransient: true,
+        fetchHtml: async (url) => {
+          calls404++;
+          throw new HttpError(`HTTP 404 al obtener ${url}`, 404, url);
+        },
+      },
+    );
+    assert.equal(r1.servers.length, 0);
+    assert.equal(r1.notFoundWrappers, 1);
+    assert.equal(calls404, 1);
+    assert.equal(errLogs.length, 0, '404 must not spam console.error');
+
+    // Second call hits cache (0 extra HTTP calls)
+    const r2 = await resolveServers(
+      [{ name: 'Embed69', url: 'https://embed69.org/f/tt28441297-1x05/', order: 1 }],
+      {
+        wrapperCache: cache,
+        throwOnTransient: true,
+        fetchHtml: async () => {
+          calls404++;
+          return '';
+        },
+      },
+    );
+    assert.equal(r2.servers.length, 0);
+    assert.equal(calls404, 1, '404 wrapper must be cached');
+
+    // Transient 503 throws when throwOnTransient is true so mapAdaptive can throttle & retry
+    await assert.rejects(
+      () => resolveServers(
+        [{ name: 'Embed69', url: 'https://embed69.org/f/tt9999999-1x01/', order: 1 }],
+        {
+          throwOnTransient: true,
+          fetchHtml: async (url) => {
+            throw new HttpError(`HTTP 503 al obtener ${url}`, 503, url);
+          },
+        },
+      ),
+      (err) => err instanceof HttpError && err.status === 503,
+    );
+  } finally {
+    console.error = origError;
+  }
+});
+

@@ -1,12 +1,13 @@
-/** Lógica cliente del panel de administración (sin dependencias externas, XSS-safe). */
+/** Lógica cliente del Catalog Studio y panel de administración (sin dependencias externas, XSS-safe). */
 
 export const ADMIN_SCRIPT = `
 (function() {
   var VIEW_TITLES = {
     overview: 'Resumen y Scrape',
-    explorer: 'Explorador de catálogo',
+    explorer: 'Gestor de Catálogo',
+    editor: 'Editor Studio',
     artifacts: 'Artefactos y cobertura',
-    api: 'API y Referencia'
+    api: 'API y Consola'
   };
 
   var PHASE_LABELS = {
@@ -31,7 +32,8 @@ export const ADMIN_SCRIPT = `
     { path: '/health', desc: 'Información del servicio, CORS (*) y endpoints' },
     { path: '/api/status', desc: 'Estado del worker, último run y meta' },
     { path: '/api/meta', desc: 'Conteos y cobertura del catálogo' },
-    { path: '/api/search?q=&limit=10', desc: 'Búsqueda paginada por título o slug' },
+    { path: '/api/genres', desc: 'Lista de géneros disponibles con conteos' },
+    { path: '/api/search?q=&limit=10', desc: 'Búsqueda paginada por título, género, año o tipo' },
     { path: '/api/index', desc: 'Índice ligero completo' },
     { path: '/api/catalog', desc: 'Catálogo completo (películas y series)' },
     { path: '/api/catalog/movies', desc: 'Películas con servidores reales resueltos' },
@@ -45,6 +47,12 @@ export const ADMIN_SCRIPT = `
     full: 'full extrae fichas, todos los episodios y descifra todos los servidores reales de películas y series.'
   };
 
+  var savedViewMode = 'table';
+  try {
+    var svm = localStorage.getItem('pivote_view_mode');
+    if (svm === 'grid' || svm === 'table') savedViewMode = svm;
+  } catch (_) {}
+
   var state = {
     view: 'overview',
     mode: 'fast',
@@ -52,15 +60,29 @@ export const ADMIN_SCRIPT = `
     activeJob: null,
     jobs: [],
     statusData: null,
+    genres: [],
     explorer: {
       q: '',
       type: '',
+      genre: '',
       year: '',
       sort: '',
+      viewMode: savedViewMode,
       offset: 0,
-      limit: 20,
+      limit: 24,
       total: 0,
-      items: []
+      items: [],
+      selected: {}
+    },
+    editor: {
+      mode: 'create',
+      targetType: null,
+      targetSlug: null,
+      tab: 'general',
+      slugAuto: true,
+      openEpisodeKey: '',
+      saving: false,
+      draft: null
     },
     detail: {
       data: null,
@@ -84,6 +106,7 @@ export const ADMIN_SCRIPT = `
   };
 
   var searchTimer = null;
+  var confirmResolver = null;
 
   function el(id) { return document.getElementById(id); }
 
@@ -118,8 +141,82 @@ export const ADMIN_SCRIPT = `
     }
   }
 
+  function slugify(str) {
+    return String(str || '')
+      .normalize('NFD')
+      .replace(/[\\u0300-\\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 96);
+  }
+
+  function hostToServerName(url) {
+    try {
+      var h = new URL(url).hostname.replace(/^www\\./i, '');
+      var part = h.split('.')[0] || h;
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    } catch (_) {
+      return 'Servidor';
+    }
+  }
+
+  function showToast(text, kind) {
+    var stack = el('toastStack');
+    if (!stack || !text) return;
+    while (stack.children.length >= 2) {
+      stack.removeChild(stack.firstChild);
+    }
+    var node = document.createElement('div');
+    node.className = 'toast' + (kind === 'ok' ? ' toast-ok' : kind === 'error' ? ' toast-error' : kind === 'warn' ? ' toast-warn' : '');
+    node.innerHTML = '<span>' + esc(text) + '</span>';
+    stack.appendChild(node);
+    setTimeout(function() {
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }, 3200);
+  }
+
+  function askConfirm(title, desc, okLabel) {
+    return new Promise(function(resolve) {
+      confirmResolver = resolve;
+      el('confirmTitle').textContent = title || 'Confirmar acción';
+      el('confirmDesc').textContent = desc || '';
+      el('confirmOkBtn').textContent = okLabel || 'Confirmar';
+      el('confirmModal').hidden = false;
+      el('confirmOkBtn').focus();
+    });
+  }
+
+  function closeConfirm(result) {
+    el('confirmModal').hidden = true;
+    var fn = confirmResolver;
+    confirmResolver = null;
+    if (fn) fn(Boolean(result));
+  }
+
+  el('confirmCancelBtn').addEventListener('click', function() { closeConfirm(false); });
+  el('confirmOkBtn').addEventListener('click', function() { closeConfirm(true); });
+  el('confirmModal').addEventListener('click', function(e) {
+    if (e.target === this) closeConfirm(false);
+  });
+
   function showMsg(text, kind) {
     var box = el('msg');
+    if (!box) return;
+    if (!text) {
+      box.hidden = true;
+      box.textContent = '';
+      box.className = 'notice';
+      return;
+    }
+    box.hidden = false;
+    box.textContent = text;
+    box.className = 'notice' + (kind === 'error' ? ' notice-error' : kind === 'ok' ? ' notice-ok' : kind === 'warn' ? ' notice-warn' : '');
+  }
+
+  function showEditorNotice(text, kind) {
+    var box = el('edNotice');
+    if (!box) return;
     if (!text) {
       box.hidden = true;
       box.textContent = '';
@@ -141,15 +238,64 @@ export const ADMIN_SCRIPT = `
     return fetch(path, Object.assign({}, opts, { headers: merged }));
   }
 
+  function parseJsonResponse(r) {
+    return r.text().then(function(txt) {
+      var parsed = null;
+      try { parsed = txt ? JSON.parse(txt) : null; } catch (_) {}
+      if (!r.ok) {
+        var msg = (parsed && parsed.error) ? parsed.error : ('HTTP ' + r.status);
+        var err = new Error(msg);
+        err.status = r.status;
+        throw err;
+      }
+      if (!parsed || typeof parsed !== 'object') {
+        var parseErr = new Error('Respuesta no JSON (HTTP ' + r.status + ')');
+        parseErr.status = r.status || 503;
+        throw parseErr;
+      }
+      return parsed;
+    });
+  }
+
   function copyText(text, btn) {
     if (!navigator.clipboard) return;
     navigator.clipboard.writeText(text).then(function() {
+      showToast('Copiado al portapapeles', 'ok');
       if (!btn) return;
       var orig = btn.textContent;
       btn.textContent = 'Copiado';
       setTimeout(function() { btn.textContent = orig; }, 1400);
     }).catch(function() {});
   }
+
+  function downloadJsonFile(filename, data) {
+    var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+  }
+
+  /* ---- Tema Claro / Oscuro ---- */
+  function syncThemeButton() {
+    var isDark = document.documentElement.classList.contains('dark');
+    var btn = el('themeToggleBtn');
+    if (btn) btn.textContent = isDark ? 'Modo claro' : 'Modo oscuro';
+  }
+
+  function toggleTheme() {
+    var nextDark = !document.documentElement.classList.contains('dark');
+    document.documentElement.classList.toggle('dark', nextDark);
+    try { localStorage.setItem('pivote_theme', nextDark ? 'dark' : 'light'); } catch (_) {}
+    syncThemeButton();
+  }
+
+  el('themeToggleBtn').addEventListener('click', toggleTheme);
+  syncThemeButton();
 
   /* ---- Navegación ---- */
   function setView(viewName) {
@@ -175,14 +321,25 @@ export const ADMIN_SCRIPT = `
     el('sidebar').classList.remove('is-open');
     el('menuToggle').setAttribute('aria-expanded', 'false');
 
-    if (viewName === 'explorer') loadExplorer();
+    if (viewName === 'explorer') {
+      loadGenres();
+      loadExplorer();
+    }
+    if (viewName === 'editor' && !state.editor.draft) {
+      openEditorCreate('movie');
+    }
     if (viewName === 'artifacts') renderArtifacts();
   }
 
   var navBtns = document.querySelectorAll('.nav-btn[data-view]');
   for (var i = 0; i < navBtns.length; i++) {
     navBtns[i].addEventListener('click', function() {
-      setView(this.getAttribute('data-view'));
+      var target = this.getAttribute('data-view');
+      if (target === 'editor' && !state.editor.draft) {
+        openEditorCreate('movie');
+        return;
+      }
+      setView(target);
     });
   }
 
@@ -192,7 +349,32 @@ export const ADMIN_SCRIPT = `
     this.setAttribute('aria-expanded', open ? 'true' : 'false');
   });
 
-  /* ---- Estado global /status ---- */
+  el('newTitleTopBtn').addEventListener('click', function() { openEditorCreate('movie'); });
+  el('overviewNewMovieBtn').addEventListener('click', function() { openEditorCreate('movie'); });
+  el('overviewNewSeriesBtn').addEventListener('click', function() { openEditorCreate('series'); });
+  el('overviewOpenExplorerBtn').addEventListener('click', function() { setView('explorer'); });
+  el('explorerNewMovieBtn').addEventListener('click', function() { openEditorCreate('movie'); });
+  el('explorerNewSeriesBtn').addEventListener('click', function() { openEditorCreate('series'); });
+  el('emptyCreateBtn').addEventListener('click', function() { openEditorCreate(state.explorer.type === 'series' ? 'series' : 'movie'); });
+
+  /* ---- Estado global /status y /genres ---- */
+  function loadGenres() {
+    return api('/api/genres', { method: 'GET' })
+      .then(function(r) { return r.ok ? r.json() : null; })
+      .then(function(data) {
+        if (!data || !Array.isArray(data.genres)) return;
+        state.genres = data.genres;
+        var sel = el('genreFilter');
+        if (!sel) return;
+        var current = state.explorer.genre;
+        sel.innerHTML = '<option value="">Todos los géneros</option>' +
+          data.genres.map(function(g) {
+            return '<option value="' + esc(g.name) + '"' + (g.name === current ? ' selected' : '') + '>' + esc(g.name) + ' (' + fmtNum(g.count) + ')</option>';
+          }).join('');
+      })
+      .catch(function() {});
+  }
+
   function loadStatus() {
     return api('/api/status', { method: 'GET' })
       .then(function(r) { return r.json(); })
@@ -228,7 +410,7 @@ export const ADMIN_SCRIPT = `
         '<span aria-hidden="true">·</span>' +
         '<span>Actualizado ' + esc(fmtDate(meta.finishedAt || meta.generatedAt)) + '</span>' +
         '<span aria-hidden="true">·</span>' +
-        '<span class="tabular">' + fmtNum(meta.errors || 0) + ' errores</span>';
+        '<span class="tabular">' + fmtNum(meta.counts.total) + ' títulos publicados</span>';
     } else {
       el('kpiMovies').textContent = '0';
       el('kpiSeries').textContent = '0';
@@ -236,7 +418,7 @@ export const ADMIN_SCRIPT = `
       el('kpiServers').textContent = '0';
       el('kpiSeasonsNote').textContent = '0 temporadas';
       el('navTotalCount').textContent = '0';
-      el('catalogMetaLine').textContent = 'Sin catálogo publicado todavía';
+      el('catalogMetaLine').textContent = 'Sin catálogo publicado todavía — crea tu primer título o ejecuta un scrape';
     }
 
     el('navFileCount').textContent = manifest && Array.isArray(manifest.files) ? String(manifest.files.length) : '0';
@@ -244,7 +426,7 @@ export const ADMIN_SCRIPT = `
     el('kpiStateNote').textContent = 'Estado: ' + statusLabel;
   }
 
-  /* ---- Selector de modo ---- */
+  /* ---- Selector de modo scrape ---- */
   function setMode(mode) {
     state.mode = (mode === 'lite' || mode === 'full') ? mode : 'fast';
     el('mode').value = state.mode;
@@ -265,25 +447,6 @@ export const ADMIN_SCRIPT = `
     state.driver.runId++;
     state.driver.inFlight = 0;
     state.driver.throttled = false;
-  }
-
-  function parseJsonResponse(r) {
-    return r.text().then(function(txt) {
-      var parsed = null;
-      try { parsed = txt ? JSON.parse(txt) : null; } catch (_) {}
-      if (!r.ok) {
-        var msg = (parsed && parsed.error) ? parsed.error : ('HTTP ' + r.status);
-        var err = new Error(msg);
-        err.status = r.status;
-        throw err;
-      }
-      if (!parsed || typeof parsed !== 'object') {
-        var parseErr = new Error('Respuesta no JSON (HTTP ' + r.status + ')');
-        parseErr.status = r.status || 503;
-        throw parseErr;
-      }
-      return parsed;
-    });
   }
 
   function fmtSeconds(sec) {
@@ -317,10 +480,7 @@ export const ADMIN_SCRIPT = `
       if (doneP > 0) {
         var pRate = doneP / elapsedSec;
         var pEta = maxP > doneP ? ((maxP - doneP) / pRate) : 0;
-        return {
-          rateText: pRate.toFixed(1) + ' págs/s',
-          etaText: pEta > 1 ? ('ETA ~' + fmtSeconds(pEta)) : ''
-        };
+        return { rateText: pRate.toFixed(1) + ' págs/s', etaText: pEta > 1 ? ('ETA ~' + fmtSeconds(pEta)) : '' };
       }
     }
     if (job.phase === 'enrichTitles' && job.processed) {
@@ -329,10 +489,7 @@ export const ADMIN_SCRIPT = `
       if (proc > 0) {
         var tRate = proc / elapsedSec;
         var tEta = total > proc ? ((total - proc) / tRate) : 0;
-        return {
-          rateText: tRate.toFixed(1) + ' títulos/s',
-          etaText: tEta > 1 ? ('ETA ~' + fmtSeconds(tEta)) : ''
-        };
+        return { rateText: tRate.toFixed(1) + ' títulos/s', etaText: tEta > 1 ? ('ETA ~' + fmtSeconds(tEta)) : '' };
       }
     }
     if (job.phase === 'enrichEpisodes' && job.processed) {
@@ -341,17 +498,11 @@ export const ADMIN_SCRIPT = `
       if (eps > 0) {
         var eRate = eps / elapsedSec;
         var eEta = totEps > eps ? ((totEps - eps) / eRate) : 0;
-        return {
-          rateText: eRate.toFixed(1) + ' eps/s',
-          etaText: eEta > 1 ? ('ETA ~' + fmtSeconds(eEta)) : ''
-        };
+        return { rateText: eRate.toFixed(1) + ' eps/s', etaText: eEta > 1 ? ('ETA ~' + fmtSeconds(eEta)) : '' };
       }
     }
     if (job.phase === 'done' && job.processed && job.processed.titles > 0) {
-      return {
-        rateText: (job.processed.titles / elapsedSec).toFixed(1) + ' títulos/s',
-        etaText: ''
-      };
+      return { rateText: (job.processed.titles / elapsedSec).toFixed(1) + ' títulos/s', etaText: '' };
     }
     return { rateText: '', etaText: '' };
   }
@@ -427,13 +578,8 @@ export const ADMIN_SCRIPT = `
           stepState = 'pending';
           label = 'Cancelado';
         } else if (currentIdx >= 0) {
-          if (i < currentIdx) {
-            stepState = 'done';
-            label = 'Completado';
-          } else if (i === currentIdx) {
-            stepState = 'active';
-            label = 'En curso';
-          }
+          if (i < currentIdx) { stepState = 'done'; label = 'Completado'; }
+          else if (i === currentIdx) { stepState = 'active'; label = 'En curso'; }
         }
       }
 
@@ -539,15 +685,13 @@ export const ADMIN_SCRIPT = `
   function desiredLanesForJob(job, maxAllowed) {
     if (!job) return 1;
     if (job.phase === 'assemble') return 1;
-    if (job.phase === 'discover' && job.pages && (job.pages.maxMovie + job.pages.maxSeries) <= 0) {
-      return 1;
-    }
+    if (job.phase === 'discover' && job.pages && (job.pages.maxMovie + job.pages.maxSeries) <= 0) return 1;
     return Math.max(1, maxAllowed);
   }
 
   function isTransientError(err) {
     var st = err && err.status;
-    if (!st) return true; // error de red o timeout
+    if (!st) return true;
     return st === 408 || st === 425 || st === 429 || (st >= 500 && st <= 526);
   }
 
@@ -574,9 +718,7 @@ export const ADMIN_SCRIPT = `
     function maybeLaunchLanes() {
       if (state.drivingJobId !== jobId || state.driver.runId !== runId || finishedHandled) return;
       var cap = desiredLanesForJob(state.activeJob, state.driver.activeLanes);
-      while (state.driver.inFlight < cap) {
-        launchOne();
-      }
+      while (state.driver.inFlight < cap) launchOne();
     }
 
     function finishJob(job) {
@@ -590,6 +732,7 @@ export const ADMIN_SCRIPT = `
         var total = job.meta && job.meta.counts ? job.meta.counts.total : (job.processed ? job.processed.titles : 0);
         var dur = fmtDuration(job.startedAt, job.updatedAt);
         showMsg('Scrape completado en ' + dur + ' (' + fmtNum(total) + ' títulos publicados).', 'ok');
+        showToast('Scrape completado (' + fmtNum(total) + ' títulos)', 'ok');
       } else if (job.phase === 'error') {
         showMsg('El scrape se detuvo: ' + (job.lastError || 'error desconocido'), 'error');
       }
@@ -607,11 +750,8 @@ export const ADMIN_SCRIPT = `
 
           consecutiveErrors = 0;
           cleanStreak++;
-          if (j && j.metrics && j.metrics.skipped) {
-            state.driver.skippedTotal += j.metrics.skipped;
-          }
+          if (j && j.metrics && j.metrics.skipped) state.driver.skippedTotal += j.metrics.skipped;
 
-          // Recuperación gradual de carriles tras pasos limpios.
           if (state.driver.activeLanes < state.driver.targetLanes) {
             var readyToFanOut = j && j.job && (
               j.job.phase === 'enrichTitles' ||
@@ -640,8 +780,7 @@ export const ADMIN_SCRIPT = `
             }
           }
 
-          var delay = (j && j.busy) ? 240 : 0;
-          setTimeout(maybeLaunchLanes, delay);
+          setTimeout(maybeLaunchLanes, (j && j.busy) ? 240 : 0);
         })
         .catch(function(err) {
           state.driver.inFlight = Math.max(0, state.driver.inFlight - 1);
@@ -656,11 +795,7 @@ export const ADMIN_SCRIPT = `
               state.driver.throttled = true;
             }
             var waitMs = Math.min(10000, Math.round(700 * Math.pow(1.45, Math.min(consecutiveErrors - 1, 7)) + Math.random() * 350));
-            showMsg(
-              'Auto-regulando a ' + state.driver.activeLanes + ' carril(es) tras ' + err.message +
-              ' · reintento automático ' + consecutiveErrors + '/15 en ' + (waitMs / 1000).toFixed(1) + ' s…',
-              'warn'
-            );
+            showMsg('Auto-regulando a ' + state.driver.activeLanes + ' carril(es) tras ' + err.message + ' · reintento ' + consecutiveErrors + '/15…', 'warn');
             if (state.activeJob) renderJobPanel(state.activeJob);
             setTimeout(maybeLaunchLanes, waitMs);
             return;
@@ -682,9 +817,7 @@ export const ADMIN_SCRIPT = `
       .then(function(j) {
         if (!j || !j.job) return;
         renderJobPanel(j.job);
-        if (autoDrive && j.job.status === 'running' && !state.drivingJobId) {
-          driveJob(j.job.jobId);
-        }
+        if (autoDrive && j.job.status === 'running' && !state.drivingJobId) driveJob(j.job.jobId);
       })
       .catch(function() {});
   }
@@ -698,9 +831,7 @@ export const ADMIN_SCRIPT = `
         if (!state.jobId && state.jobs.length > 0) {
           state.jobId = state.jobs[0].jobId;
           renderJobPanel(state.jobs[0]);
-          if (state.jobs[0].status === 'running' && !state.drivingJobId) {
-            driveJob(state.jobs[0].jobId);
-          }
+          if (state.jobs[0].status === 'running' && !state.drivingJobId) driveJob(state.jobs[0].jobId);
         }
       })
       .catch(function() {});
@@ -726,24 +857,20 @@ export const ADMIN_SCRIPT = `
         '<td class="col-num">' + fmtNum(job.processed ? job.processed.titles : 0) + '</td>' +
         '<td class="col-num">' + fmtNum(job.errors) + '</td>' +
         '<td class="col-actions">' +
-          '<button type="button" class="btn btn-sm" data-select-job="' + esc(job.jobId) + '">Ver</button>' +
-          (canResume ? ' <button type="button" class="btn btn-sm" data-resume-job="' + esc(job.jobId) + '">Reanudar</button>' : '') +
+          '<button type="button" class="btn btn-xs" data-select-job="' + esc(job.jobId) + '">Ver</button>' +
+          (canResume ? ' <button type="button" class="btn btn-xs" data-resume-job="' + esc(job.jobId) + '">Reanudar</button>' : '') +
         '</td>' +
       '</tr>';
     }).join('');
   }
 
   el('jobsTableBody').addEventListener('click', function(e) {
-    var target = e.target;
-    if (!target || target.tagName !== 'BUTTON') return;
+    var target = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!target) return;
     var selectId = target.getAttribute('data-select-job');
     var resumeId = target.getAttribute('data-resume-job');
-    if (selectId) {
-      state.jobId = selectId;
-      pollCurrentJob(false);
-    } else if (resumeId) {
-      resumeJobById(resumeId);
-    }
+    if (selectId) { state.jobId = selectId; pollCurrentJob(false); }
+    else if (resumeId) { resumeJobById(resumeId); }
   });
 
   el('start').addEventListener('click', function() {
@@ -766,12 +893,8 @@ export const ADMIN_SCRIPT = `
         loadStatus();
         driveJob(j.jobId);
       })
-      .catch(function(err) {
-        showMsg('Error: ' + err.message, 'error');
-      })
-      .finally(function() {
-        el('start').disabled = false;
-      });
+      .catch(function(err) { showMsg('Error: ' + err.message, 'error'); })
+      .finally(function() { el('start').disabled = false; });
   });
 
   el('stepNowBtn').addEventListener('click', function() {
@@ -785,31 +908,19 @@ export const ADMIN_SCRIPT = `
     if (!state.jobId) return;
     stopDriver();
     api('/api/scrape/' + encodeURIComponent(state.jobId) + '/cancel', { method: 'POST' })
-      .then(function(r) {
-        return r.json().then(function(j) {
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          return j;
-        });
-      })
+      .then(parseJsonResponse)
       .then(function(j) {
         showMsg('Job cancelado: ' + j.jobId, 'warn');
         pollCurrentJob(false);
         loadJobsHistory();
         loadStatus();
       })
-      .catch(function(err) {
-        showMsg('Error al cancelar: ' + err.message, 'error');
-      });
+      .catch(function(err) { showMsg('Error al cancelar: ' + err.message, 'error'); });
   });
 
   function resumeJobById(jobId) {
     api('/api/scrape/' + encodeURIComponent(jobId) + '/resume', { method: 'POST' })
-      .then(function(r) {
-        return r.json().then(function(j) {
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          return j;
-        });
-      })
+      .then(parseJsonResponse)
       .then(function(j) {
         state.jobId = j.jobId;
         if (j.job) renderJobPanel(j.job);
@@ -818,35 +929,62 @@ export const ADMIN_SCRIPT = `
         loadStatus();
         driveJob(j.jobId);
       })
-      .catch(function(err) {
-        showMsg('Error al reanudar: ' + err.message, 'error');
-      });
+      .catch(function(err) { showMsg('Error al reanudar: ' + err.message, 'error'); });
   }
 
-  el('resumeBtn').addEventListener('click', function() {
-    if (state.jobId) resumeJobById(state.jobId);
-  });
-
+  el('resumeBtn').addEventListener('click', function() { if (state.jobId) resumeJobById(state.jobId); });
   el('refreshJobsBtn').addEventListener('click', loadJobsHistory);
 
-  /* ---- Explorador de catálogo ---- */
+  /* ---- Gestor / Explorador de catálogo (Tabla + Tarjetas + Selección en lote) ---- */
+  function syncViewModeButtons() {
+    var btns = document.querySelectorAll('[data-view-mode]');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].setAttribute('aria-pressed', btns[i].getAttribute('data-view-mode') === state.explorer.viewMode ? 'true' : 'false');
+    }
+  }
+  syncViewModeButtons();
+
+  function selectedList() {
+    var out = [];
+    for (var k in state.explorer.selected) {
+      if (Object.prototype.hasOwnProperty.call(state.explorer.selected, k)) {
+        out.push(state.explorer.selected[k]);
+      }
+    }
+    return out;
+  }
+
+  function updateBulkBar() {
+    var list = selectedList();
+    var bar = el('bulkBar');
+    if (!bar) return;
+    if (list.length === 0) {
+      bar.hidden = true;
+    } else {
+      bar.hidden = false;
+      el('bulkCountLabel').textContent = fmtNum(list.length) + (list.length === 1 ? ' título seleccionado' : ' títulos seleccionados');
+    }
+    var selectAll = el('selectAllPage');
+    if (selectAll) {
+      var items = state.explorer.items;
+      var allSelected = items.length > 0 && items.every(function(it) { return Boolean(state.explorer.selected[it.type + ':' + it.slug]); });
+      selectAll.checked = allSelected;
+    }
+  }
+
   function loadExplorer() {
     var ex = state.explorer;
     var params = new URLSearchParams();
     if (ex.q) params.set('q', ex.q);
     if (ex.type) params.set('type', ex.type);
+    if (ex.genre) params.set('genre', ex.genre);
     if (ex.year && /^\\d{4}$/.test(ex.year)) params.set('year', ex.year);
     if (ex.sort) params.set('sort', ex.sort);
     params.set('limit', String(ex.limit));
     params.set('offset', String(ex.offset));
 
     api('/api/search?' + params.toString(), { method: 'GET' })
-      .then(function(r) {
-        return r.json().then(function(j) {
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          return j;
-        });
-      })
+      .then(parseJsonResponse)
       .then(function(data) {
         ex.total = data.total || 0;
         ex.items = Array.isArray(data.items) ? data.items : [];
@@ -861,46 +999,231 @@ export const ADMIN_SCRIPT = `
 
   function renderExplorer(errorMessage) {
     var ex = state.explorer;
-    el('explorerCountLine').textContent = fmtNum(ex.total) + ' resultados';
+    el('explorerCountLine').textContent = fmtNum(ex.total) + (ex.total === 1 ? ' resultado' : ' resultados');
 
     if (errorMessage || ex.items.length === 0) {
       el('explorerTableWrap').hidden = true;
+      el('explorerGrid').hidden = true;
       el('explorerPagination').hidden = true;
       el('explorerEmpty').hidden = false;
-      el('explorerEmptyTitle').textContent = errorMessage ? 'Índice no disponible' : 'Sin resultados';
-      el('explorerEmptyDesc').textContent = errorMessage || 'Prueba con otro término o limpia los filtros activos.';
+      el('explorerEmptyTitle').textContent = errorMessage ? 'Catálogo aún vacío' : 'Sin resultados';
+      el('explorerEmptyDesc').textContent = errorMessage
+        ? 'Todavía no hay títulos publicados. Puedes crear tu primera película o serie ahora mismo.'
+        : 'Prueba con otro término o limpia los filtros activos.';
+      updateBulkBar();
       return;
     }
 
     el('explorerEmpty').hidden = true;
-    el('explorerTableWrap').hidden = false;
     el('explorerPagination').hidden = false;
 
-    el('explorerTableBody').innerHTML = ex.items.map(function(item) {
-      var typeLabel = item.type === 'series' ? 'Serie' : 'Película';
-      var initial = (item.title || '?').slice(0, 2).toUpperCase();
-      var posterHtml = item.poster
-        ? '<img class="poster-thumb" src="' + esc(item.poster) + '" alt="Portada de ' + esc(item.title) + '" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'flex\\'">' +
-          '<div class="poster-fallback" style="display:none" aria-hidden="true">' + esc(initial) + '</div>'
-        : '<div class="poster-fallback" aria-hidden="true">' + esc(initial) + '</div>';
+    if (ex.viewMode === 'grid') {
+      el('explorerTableWrap').hidden = true;
+      el('explorerGrid').hidden = false;
+      el('explorerGrid').innerHTML = ex.items.map(function(item) {
+        var key = item.type + ':' + item.slug;
+        var isSel = Boolean(state.explorer.selected[key]);
+        var typeLabel = item.type === 'series' ? 'Serie' : 'Película';
+        var initial = (item.title || '?').slice(0, 2).toUpperCase();
+        var posterHtml = item.poster
+          ? '<img class="media-card-poster" src="' + esc(item.poster) + '" alt="Portada de ' + esc(item.title) + '" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'flex\\'">' +
+            '<div class="media-card-fallback" style="display:none"><span class="media-card-fallback-code">' + esc(initial) + '</span><span>' + esc(typeLabel) + '</span></div>'
+          : '<div class="media-card-fallback"><span class="media-card-fallback-code">' + esc(initial) + '</span><span>' + esc(typeLabel) + '</span></div>';
 
-      var ratingText = item.rating != null ? Number(item.rating).toFixed(1) + ' / 10' : '—';
-      return '<tr>' +
-        '<td><div class="title-cell">' + posterHtml +
-          '<div style="min-width:0"><span class="title-name">' + esc(item.title) + '</span>' +
-          '<span class="title-slug">' + esc(item.slug) + '</span></div></div></td>' +
-        '<td>' + esc(typeLabel) + '</td>' +
-        '<td class="col-num">' + (item.year ? esc(item.year) : '—') + '</td>' +
-        '<td class="col-num">' + esc(ratingText) + '</td>' +
-        '<td class="col-actions"><button type="button" class="btn btn-sm" data-open-type="' + esc(item.type) + '" data-open-slug="' + esc(item.slug) + '">Ver ficha</button></td>' +
-      '</tr>';
-    }).join('');
+        var metaBits = [typeLabel];
+        if (item.year) metaBits.push(String(item.year));
+        if (item.rating != null) metaBits.push(Number(item.rating).toFixed(1) + '/10');
+        if (item.type === 'series' && item.episodesCount) metaBits.push(item.episodesCount + ' eps');
+
+        return '<article class="media-card' + (isSel ? ' is-selected' : '') + '">' +
+          '<div class="media-card-poster-wrap">' +
+            posterHtml +
+            '<label class="media-card-check" title="Seleccionar"><input type="checkbox" class="row-check" data-select-key="' + esc(key) + '" data-item-type="' + esc(item.type) + '" data-item-slug="' + esc(item.slug) + '" data-item-title="' + esc(item.title) + '"' + (isSel ? ' checked' : '') + '></label>' +
+          '</div>' +
+          '<div class="media-card-body">' +
+            '<div class="media-card-title" title="' + esc(item.title) + '">' + esc(item.title) + '</div>' +
+            '<div class="media-card-meta">' + esc(metaBits.join(' · ')) + '</div>' +
+            '<div class="media-card-actions">' +
+              '<button type="button" class="btn btn-xs" data-open-type="' + esc(item.type) + '" data-open-slug="' + esc(item.slug) + '">Ver</button>' +
+              '<button type="button" class="btn btn-primary btn-xs" data-edit-type="' + esc(item.type) + '" data-edit-slug="' + esc(item.slug) + '">Editar</button>' +
+              '<button type="button" class="btn btn-danger btn-xs" style="flex:0" data-del-type="' + esc(item.type) + '" data-del-slug="' + esc(item.slug) + '" data-del-title="' + esc(item.title) + '" title="Eliminar">×</button>' +
+            '</div>' +
+          '</div>' +
+        '</article>';
+      }).join('');
+    } else {
+      el('explorerGrid').hidden = true;
+      el('explorerTableWrap').hidden = false;
+      el('explorerTableBody').innerHTML = ex.items.map(function(item) {
+        var key = item.type + ':' + item.slug;
+        var isSel = Boolean(state.explorer.selected[key]);
+        var typeLabel = item.type === 'series' ? 'Serie' : 'Película';
+        var initial = (item.title || '?').slice(0, 2).toUpperCase();
+        var posterHtml = item.poster
+          ? '<img class="poster-thumb" src="' + esc(item.poster) + '" alt="Portada de ' + esc(item.title) + '" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'flex\\'">' +
+            '<div class="poster-fallback" style="display:none" aria-hidden="true">' + esc(initial) + '</div>'
+          : '<div class="poster-fallback" aria-hidden="true">' + esc(initial) + '</div>';
+
+        var ratingText = item.rating != null ? Number(item.rating).toFixed(1) : '—';
+        var genresText = Array.isArray(item.genres) && item.genres.length ? item.genres.slice(0, 3).join(' · ') : '—';
+        var seriesMeta = item.type === 'series' && item.episodesCount ? (' · ' + item.episodesCount + ' eps') : '';
+
+        return '<tr>' +
+          '<td class="col-check"><input type="checkbox" class="row-check" data-select-key="' + esc(key) + '" data-item-type="' + esc(item.type) + '" data-item-slug="' + esc(item.slug) + '" data-item-title="' + esc(item.title) + '"' + (isSel ? ' checked' : '') + ' aria-label="Seleccionar ' + esc(item.title) + '"></td>' +
+          '<td><div class="title-cell">' + posterHtml +
+            '<div style="min-width:0"><span class="title-name">' + esc(item.title) + '</span>' +
+            '<span class="title-slug">' + esc(item.slug) + esc(seriesMeta) + '</span></div></div></td>' +
+          '<td>' + esc(typeLabel) + '</td>' +
+          '<td class="hide-mobile" style="color:var(--ink-secondary);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(genresText) + '</td>' +
+          '<td class="col-num">' + (item.year ? esc(item.year) : '—') + '</td>' +
+          '<td class="col-num">' + esc(ratingText) + '</td>' +
+          '<td class="col-actions"><div class="action-group">' +
+            '<button type="button" class="btn btn-xs" data-open-type="' + esc(item.type) + '" data-open-slug="' + esc(item.slug) + '">Ver</button>' +
+            '<button type="button" class="btn btn-xs" data-edit-type="' + esc(item.type) + '" data-edit-slug="' + esc(item.slug) + '">Editar</button>' +
+            '<button type="button" class="btn btn-xs hide-mobile" data-dup-type="' + esc(item.type) + '" data-dup-slug="' + esc(item.slug) + '">Duplicar</button>' +
+            '<button type="button" class="btn btn-danger btn-xs" data-del-type="' + esc(item.type) + '" data-del-slug="' + esc(item.slug) + '" data-del-title="' + esc(item.title) + '">Eliminar</button>' +
+          '</div></td>' +
+        '</tr>';
+      }).join('');
+    }
 
     var start = ex.offset + 1;
     var end = Math.min(ex.offset + ex.items.length, ex.total);
     el('pageInfo').textContent = 'Mostrando ' + fmtNum(start) + '–' + fmtNum(end) + ' de ' + fmtNum(ex.total);
     el('prevPageBtn').disabled = ex.offset <= 0;
     el('nextPageBtn').disabled = ex.offset + ex.limit >= ex.total;
+    updateBulkBar();
+  }
+
+  function handleExplorerInteraction(e) {
+    var chk = e.target && e.target.closest ? e.target.closest('input[data-select-key]') : null;
+    if (chk) {
+      var key = chk.getAttribute('data-select-key');
+      if (chk.checked) {
+        state.explorer.selected[key] = {
+          type: chk.getAttribute('data-item-type'),
+          slug: chk.getAttribute('data-item-slug'),
+          title: chk.getAttribute('data-item-title')
+        };
+      } else {
+        delete state.explorer.selected[key];
+      }
+      var card = chk.closest('.media-card');
+      if (card) card.classList.toggle('is-selected', chk.checked);
+      updateBulkBar();
+      return;
+    }
+
+    var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!btn) return;
+
+    if (btn.hasAttribute('data-open-type')) {
+      openTitleDetail(btn.getAttribute('data-open-type'), btn.getAttribute('data-open-slug'));
+      return;
+    }
+    if (btn.hasAttribute('data-edit-type')) {
+      openEditorEdit(btn.getAttribute('data-edit-type'), btn.getAttribute('data-edit-slug'));
+      return;
+    }
+    if (btn.hasAttribute('data-dup-type')) {
+      openEditorDuplicate(btn.getAttribute('data-dup-type'), btn.getAttribute('data-dup-slug'));
+      return;
+    }
+    if (btn.hasAttribute('data-del-type')) {
+      confirmAndDeleteTitle(
+        btn.getAttribute('data-del-type'),
+        btn.getAttribute('data-del-slug'),
+        btn.getAttribute('data-del-title')
+      );
+    }
+  }
+
+  el('explorerTableBody').addEventListener('click', handleExplorerInteraction);
+  el('explorerGrid').addEventListener('click', handleExplorerInteraction);
+
+  el('selectAllPage').addEventListener('change', function() {
+    var checked = this.checked;
+    for (var i = 0; i < state.explorer.items.length; i++) {
+      var it = state.explorer.items[i];
+      var k = it.type + ':' + it.slug;
+      if (checked) state.explorer.selected[k] = { type: it.type, slug: it.slug, title: it.title };
+      else delete state.explorer.selected[k];
+    }
+    renderExplorer(null);
+  });
+
+  el('bulkSelectPageBtn').addEventListener('click', function() {
+    for (var i = 0; i < state.explorer.items.length; i++) {
+      var it = state.explorer.items[i];
+      state.explorer.selected[it.type + ':' + it.slug] = { type: it.type, slug: it.slug, title: it.title };
+    }
+    renderExplorer(null);
+  });
+
+  el('bulkClearBtn').addEventListener('click', function() {
+    state.explorer.selected = {};
+    renderExplorer(null);
+  });
+
+  el('bulkExportBtn').addEventListener('click', function() {
+    var list = selectedList();
+    if (!list.length) return;
+    downloadJsonFile('pivote-seleccion-' + list.length + '.json', {
+      exportedAt: new Date().toISOString(),
+      count: list.length,
+      items: list
+    });
+    showToast('Exportados ' + list.length + ' títulos en JSON', 'ok');
+  });
+
+  el('bulkDeleteBtn').addEventListener('click', function() {
+    var list = selectedList();
+    if (!list.length) return;
+    askConfirm(
+      'Eliminar ' + list.length + (list.length === 1 ? ' título' : ' títulos'),
+      'Esta acción eliminará los títulos seleccionados de D1 y de sus shards KV inmediatamente.',
+      'Eliminar ' + list.length
+    ).then(function(ok) {
+      if (!ok) return;
+      api('/api/titles/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({ items: list.map(function(x) { return { type: x.type, slug: x.slug }; }) })
+      })
+        .then(parseJsonResponse)
+        .then(function(res) {
+          state.explorer.selected = {};
+          showToast('Eliminados ' + fmtNum(res.deletedCount) + ' títulos correctamente', 'ok');
+          loadStatus();
+          loadGenres();
+          loadExplorer();
+        })
+        .catch(function(err) { showToast('Error al eliminar en lote: ' + err.message, 'error'); });
+    });
+  });
+
+  function confirmAndDeleteTitle(type, slug, titleName) {
+    askConfirm(
+      'Eliminar «' + (titleName || slug) + '»',
+      'Se eliminará de D1, de su shard KV y del índice público de búsqueda.',
+      'Eliminar'
+    ).then(function(ok) {
+      if (!ok) return Promise.resolve(false);
+      return api('/api/title/' + encodeURIComponent(type) + '/' + encodeURIComponent(slug), { method: 'DELETE' })
+        .then(parseJsonResponse)
+        .then(function() {
+          delete state.explorer.selected[type + ':' + slug];
+          showToast('Título eliminado: ' + (titleName || slug), 'ok');
+          loadStatus();
+          loadGenres();
+          if (state.view === 'editor') setView('explorer');
+          else loadExplorer();
+          return true;
+        })
+        .catch(function(err) {
+          showToast('Error al eliminar: ' + err.message, 'error');
+          return false;
+        });
+    });
   }
 
   el('searchInput').addEventListener('input', function() {
@@ -916,8 +1239,7 @@ export const ADMIN_SCRIPT = `
   var typeBtns = document.querySelectorAll('[data-type-filter]');
   for (var t = 0; t < typeBtns.length; t++) {
     typeBtns[t].addEventListener('click', function() {
-      var val = this.getAttribute('data-type-filter');
-      state.explorer.type = val;
+      state.explorer.type = this.getAttribute('data-type-filter');
       state.explorer.offset = 0;
       for (var k = 0; k < typeBtns.length; k++) {
         typeBtns[k].setAttribute('aria-pressed', typeBtns[k] === this ? 'true' : 'false');
@@ -925,6 +1247,12 @@ export const ADMIN_SCRIPT = `
       loadExplorer();
     });
   }
+
+  el('genreFilter').addEventListener('change', function() {
+    state.explorer.genre = this.value;
+    state.explorer.offset = 0;
+    loadExplorer();
+  });
 
   el('yearFilter').addEventListener('input', function() {
     var val = this.value.replace(/[^\\d]/g, '').slice(0, 4);
@@ -942,13 +1270,25 @@ export const ADMIN_SCRIPT = `
     loadExplorer();
   });
 
+  var viewModeBtns = document.querySelectorAll('[data-view-mode]');
+  for (var vm = 0; vm < viewModeBtns.length; vm++) {
+    viewModeBtns[vm].addEventListener('click', function() {
+      state.explorer.viewMode = this.getAttribute('data-view-mode') === 'grid' ? 'grid' : 'table';
+      try { localStorage.setItem('pivote_view_mode', state.explorer.viewMode); } catch (_) {}
+      syncViewModeButtons();
+      renderExplorer(null);
+    });
+  }
+
   el('clearFiltersBtn').addEventListener('click', function() {
     state.explorer.q = '';
     state.explorer.type = '';
+    state.explorer.genre = '';
     state.explorer.year = '';
     state.explorer.sort = '';
     state.explorer.offset = 0;
     el('searchInput').value = '';
+    el('genreFilter').value = '';
     el('yearFilter').value = '';
     el('sortSelect').value = '';
     for (var k = 0; k < typeBtns.length; k++) {
@@ -967,20 +1307,1020 @@ export const ADMIN_SCRIPT = `
     loadExplorer();
   });
 
-  /* ---- Inspector de ficha (Modal) ---- */
-  el('explorerTableBody').addEventListener('click', function(e) {
-    var btn = e.target;
-    if (!btn || btn.tagName !== 'BUTTON') return;
-    var type = btn.getAttribute('data-open-type');
-    var slug = btn.getAttribute('data-open-slug');
-    if (type && slug) openTitleDetail(type, slug);
+  /* ---- EDITOR STUDIO (CREAR / EDITAR / DUPLICAR) ---- */
+  function emptyDraft(type) {
+    return {
+      type: type === 'series' ? 'series' : 'movie',
+      title: '',
+      originalTitle: '',
+      slug: '',
+      year: '',
+      rating: '',
+      duration: '',
+      imdbId: '',
+      genres: '',
+      countries: '',
+      studios: '',
+      cast: '',
+      trailer: '',
+      synopsis: '',
+      poster: '',
+      hero: '',
+      url: '',
+      servers: [],
+      seasons: type === 'series' ? [{ number: 1, episodes: [] }] : []
+    };
+  }
+
+  function namesToCsv(arr) {
+    if (!Array.isArray(arr)) return '';
+    return arr.map(function(x) { return typeof x === 'string' ? x : (x && x.name ? x.name : ''); })
+      .filter(Boolean)
+      .join(', ');
+  }
+
+  function titleToDraft(t) {
+    var seasons = Array.isArray(t.seasons) ? t.seasons.map(function(s) {
+      return {
+        number: Number(s.number) || 1,
+        episodes: Array.isArray(s.episodes) ? s.episodes.map(function(ep) {
+          return {
+            season: Number(ep.season || s.number) || 1,
+            number: Number(ep.number) || 1,
+            title: ep.title || ('Episodio ' + ep.number),
+            description: ep.description || '',
+            image: ep.image || '',
+            duration: ep.duration != null ? String(ep.duration) : '',
+            premiere: Boolean(ep.premiere),
+            imdbId: ep.imdbId || '',
+            servers: Array.isArray(ep.servers) ? ep.servers.map(function(sv) {
+              return {
+                name: sv.name || 'Servidor',
+                url: sv.url || '',
+                language: (sv.language || 'LAT').toUpperCase(),
+                kind: sv.kind === 'download' ? 'download' : 'stream'
+              };
+            }) : []
+          };
+        }) : []
+      };
+    }) : [];
+
+    return {
+      type: t.type === 'series' ? 'series' : 'movie',
+      title: t.title || '',
+      originalTitle: t.originalTitle || '',
+      slug: t.slug || '',
+      year: t.year != null ? String(t.year) : '',
+      rating: t.rating && t.rating.value != null ? String(t.rating.value) : (typeof t.rating === 'number' ? String(t.rating) : ''),
+      duration: t.duration != null ? String(t.duration) : '',
+      imdbId: t.imdbId || '',
+      genres: namesToCsv(t.genres),
+      countries: namesToCsv(t.countries),
+      studios: namesToCsv(t.productionCompanies || t.studios),
+      cast: namesToCsv(t.cast),
+      trailer: (t.trailer && (t.trailer.embedUrl || t.trailer.youtubeId)) || '',
+      synopsis: t.synopsis || '',
+      poster: (t.images && t.images.poster) || '',
+      hero: (t.images && t.images.hero) || '',
+      url: t.url || '',
+      servers: Array.isArray(t.servers) ? t.servers.map(function(sv) {
+        return {
+          name: sv.name || 'Servidor',
+          url: sv.url || '',
+          language: (sv.language || 'LAT').toUpperCase(),
+          kind: sv.kind === 'download' ? 'download' : 'stream'
+        };
+      }) : [],
+      seasons: seasons
+    };
+  }
+
+  function draftToApiPayload(d) {
+    var payload = {
+      type: d.type,
+      title: d.title.trim(),
+      originalTitle: d.originalTitle.trim() || null,
+      slug: d.slug.trim() || slugify(d.title),
+      year: d.year !== '' ? Number(d.year) : null,
+      rating: d.rating !== '' ? Number(d.rating) : null,
+      duration: d.duration !== '' ? Number(d.duration) : null,
+      imdbId: d.imdbId.trim() || null,
+      genres: d.genres.split(',').map(function(x) { return x.trim(); }).filter(Boolean),
+      countries: d.countries.split(',').map(function(x) { return x.trim(); }).filter(Boolean),
+      productionCompanies: d.studios.split(',').map(function(x) { return x.trim(); }).filter(Boolean),
+      cast: d.cast.split(',').map(function(x) { return x.trim(); }).filter(Boolean),
+      trailer: d.trailer.trim() || null,
+      synopsis: d.synopsis.trim() || null,
+      images: {
+        poster: d.poster.trim() || null,
+        hero: d.hero.trim() || d.poster.trim() || null,
+        thumbnail: d.poster.trim() || null
+      },
+      url: d.url.trim() || null
+    };
+
+    if (d.type === 'movie') {
+      payload.servers = (d.servers || [])
+        .filter(function(s) { return s && s.url && s.url.trim(); })
+        .map(function(s, idx) {
+          return {
+            name: (s.name || '').trim() || hostToServerName(s.url),
+            url: s.url.trim(),
+            language: (s.language || 'LAT').toUpperCase(),
+            kind: s.kind === 'download' ? 'download' : 'stream',
+            order: idx + 1
+          };
+        });
+      payload.seasons = [];
+    } else {
+      payload.servers = [];
+      payload.seasons = (d.seasons || []).map(function(s) {
+        return {
+          number: Number(s.number) || 1,
+          episodes: (s.episodes || []).map(function(ep) {
+            return {
+              season: Number(s.number) || 1,
+              number: Number(ep.number) || 1,
+              title: (ep.title || '').trim() || ('Episodio ' + ep.number),
+              description: (ep.description || '').trim() || null,
+              image: (ep.image || '').trim() || null,
+              duration: ep.duration !== '' && ep.duration != null ? Number(ep.duration) : null,
+              premiere: Boolean(ep.premiere),
+              imdbId: (ep.imdbId || '').trim() || null,
+              servers: (ep.servers || [])
+                .filter(function(sv) { return sv && sv.url && sv.url.trim(); })
+                .map(function(sv, idx) {
+                  return {
+                    name: (sv.name || '').trim() || hostToServerName(sv.url),
+                    url: sv.url.trim(),
+                    language: (sv.language || 'LAT').toUpperCase(),
+                    kind: sv.kind === 'download' ? 'download' : 'stream',
+                    order: idx + 1
+                  };
+                })
+            };
+          })
+        };
+      });
+    }
+    return payload;
+  }
+
+  function openEditorCreate(defaultType) {
+    state.editor.mode = 'create';
+    state.editor.targetType = null;
+    state.editor.targetSlug = null;
+    state.editor.tab = 'general';
+    state.editor.slugAuto = true;
+    state.editor.openEpisodeKey = '';
+    state.editor.draft = emptyDraft(defaultType || 'movie');
+    showEditorNotice('', '');
+    setView('editor');
+    hydrateEditorFields();
+    setEditorTab('general');
+    if (el('edTitle')) el('edTitle').focus();
+  }
+
+  function openEditorEdit(type, slug) {
+    showEditorNotice('', '');
+    setView('editor');
+    el('edHeading').textContent = 'Cargando ficha…';
+    el('edSub').textContent = 'Obteniendo /api/title/' + type + '/' + slug;
+    api('/api/title/' + encodeURIComponent(type) + '/' + encodeURIComponent(slug), { method: 'GET' })
+      .then(parseJsonResponse)
+      .then(function(title) {
+        state.editor.mode = 'edit';
+        state.editor.targetType = title.type;
+        state.editor.targetSlug = title.slug;
+        state.editor.slugAuto = false;
+        state.editor.openEpisodeKey = '';
+        state.editor.draft = titleToDraft(title);
+        hydrateEditorFields();
+        setEditorTab('general');
+      })
+      .catch(function(err) {
+        showEditorNotice('No se pudo cargar la ficha: ' + err.message, 'error');
+      });
+  }
+
+  function openEditorDuplicate(type, slug) {
+    showEditorNotice('', '');
+    setView('editor');
+    el('edHeading').textContent = 'Duplicando ficha…';
+    api('/api/title/' + encodeURIComponent(type) + '/' + encodeURIComponent(slug), { method: 'GET' })
+      .then(parseJsonResponse)
+      .then(function(title) {
+        var d = titleToDraft(title);
+        d.title = d.title + ' (Copia)';
+        d.slug = slugify(d.slug + '-copia');
+        d.url = '';
+        state.editor.mode = 'create';
+        state.editor.targetType = null;
+        state.editor.targetSlug = null;
+        state.editor.slugAuto = false;
+        state.editor.openEpisodeKey = '';
+        state.editor.draft = d;
+        hydrateEditorFields();
+        setEditorTab('general');
+        showToast('Ficha duplicada en modo creación — ajusta título/slug y guarda', 'ok');
+      })
+      .catch(function(err) {
+        showEditorNotice('No se pudo duplicar la ficha: ' + err.message, 'error');
+      });
+  }
+
+  function setEditorTab(tab) {
+    state.editor.tab = tab;
+    var tabs = document.querySelectorAll('[data-ed-tab]');
+    for (var i = 0; i < tabs.length; i++) {
+      tabs[i].setAttribute('aria-pressed', tabs[i].getAttribute('data-ed-tab') === tab ? 'true' : 'false');
+    }
+    el('edTabGeneral').hidden = tab !== 'general';
+    el('edTabMedia').hidden = tab !== 'media';
+    el('edTabJson').hidden = tab !== 'json';
+    if (tab === 'json' && state.editor.draft) {
+      el('edJsonTextarea').value = JSON.stringify(draftToApiPayload(state.editor.draft), null, 2);
+    }
+  }
+
+  var edTabBtns = document.querySelectorAll('[data-ed-tab]');
+  for (var et = 0; et < edTabBtns.length; et++) {
+    edTabBtns[et].addEventListener('click', function() {
+      setEditorTab(this.getAttribute('data-ed-tab'));
+    });
+  }
+
+  function hydrateEditorFields() {
+    var d = state.editor.draft;
+    if (!d) return;
+
+    var isEdit = state.editor.mode === 'edit';
+    el('edHeading').textContent = isEdit ? ('Editando: ' + (d.title || state.editor.targetSlug)) : (d.type === 'series' ? 'Nueva serie' : 'Nueva película');
+    el('edSub').textContent = isEdit
+      ? ('Clave actual: ' + state.editor.targetType + ':' + state.editor.targetSlug + ' · Al guardar se actualiza D1 y su shard KV en milisegundos.')
+      : 'Completa los campos o usa «Auto-completar desde URL» a la derecha. Todo se sincroniza en D1 + KV.';
+    el('edDeleteBtn').hidden = !isEdit;
+    el('edSaveBtn').textContent = isEdit ? 'Guardar cambios' : 'Publicar título';
+    el('edSlugAuto').checked = state.editor.slugAuto;
+
+    var typeButtons = document.querySelectorAll('[data-ed-type]');
+    for (var i = 0; i < typeButtons.length; i++) {
+      typeButtons[i].setAttribute('aria-pressed', typeButtons[i].getAttribute('data-ed-type') === d.type ? 'true' : 'false');
+    }
+
+    el('edTitle').value = d.title;
+    el('edOriginalTitle').value = d.originalTitle;
+    el('edSlug').value = d.slug;
+    el('edYear').value = d.year;
+    el('edRating').value = d.rating;
+    el('edDuration').value = d.duration;
+    el('edImdbId').value = d.imdbId;
+    el('edGenres').value = d.genres;
+    el('edSynopsis').value = d.synopsis;
+    el('edCountries').value = d.countries;
+    el('edStudios').value = d.studios;
+    el('edCast').value = d.cast;
+    el('edTrailer').value = d.trailer;
+    el('edPoster').value = d.poster;
+    el('edHero').value = d.hero;
+    el('edUrl').value = d.url;
+
+    el('edMovieSection').hidden = d.type !== 'movie';
+    el('edSeriesSection').hidden = d.type !== 'series';
+
+    renderMovieServersEditor();
+    renderSeriesSeasonsEditor();
+    renderEditorPreview();
+  }
+
+  function renderEditorPreview() {
+    var d = state.editor.draft;
+    if (!d) return;
+
+    var titleText = d.title.trim() || 'Sin título';
+    var typeLabel = d.type === 'series' ? 'Serie' : 'Película';
+    var initial = titleText.slice(0, 2).toUpperCase();
+    var frame = el('edPreviewFrame');
+    if (d.poster && /^https?:\\/\\//i.test(d.poster.trim())) {
+      frame.innerHTML =
+        '<img src="' + esc(d.poster.trim()) + '" alt="Vista previa de portada" referrerpolicy="no-referrer" onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'flex\\'">' +
+        '<div class="media-card-fallback" style="display:none"><span class="media-card-fallback-code">' + esc(initial) + '</span><span>URL de imagen no cargada</span></div>';
+    } else {
+      frame.innerHTML = '<div class="media-card-fallback"><span class="media-card-fallback-code">' + esc(initial) + '</span><span>' + esc(typeLabel) + ' · 2:3</span></div>';
+    }
+
+    el('edPreviewTitle').textContent = titleText;
+    var metaParts = [typeLabel, d.year ? d.year : 'Sin año'];
+    if (d.slug) metaParts.push('/' + d.slug);
+    el('edPreviewMeta').textContent = metaParts.join(' · ');
+    el('edPreviewGenres').textContent = d.genres.trim() || 'Sin géneros asignados';
+    el('edStatRating').textContent = d.rating !== '' ? Number(d.rating).toFixed(1) : '—';
+
+    if (d.type === 'movie') {
+      var srvCount = (d.servers || []).filter(function(s) { return s && s.url && s.url.trim(); }).length;
+      el('edStatMediaA').textContent = fmtNum(srvCount);
+      el('edStatMediaALbl').textContent = 'Servidores';
+      el('edStatMediaB').textContent = d.duration ? (d.duration + 'm') : '—';
+      el('edStatMediaBLbl').textContent = 'Duración';
+      el('edMediaTabBtn').textContent = 'Servidores (' + srvCount + ')';
+      el('edMovieServersTitle').textContent = 'Servidores de la película (' + d.servers.length + ')';
+    } else {
+      var seasonsCount = d.seasons.length;
+      var epsCount = 0;
+      var totalEpSrv = 0;
+      for (var i = 0; i < d.seasons.length; i++) {
+        var eps = d.seasons[i].episodes || [];
+        epsCount += eps.length;
+        for (var j = 0; j < eps.length; j++) {
+          var epCount = (eps[j].servers || []).filter(function(sv) { return sv && sv.url && sv.url.trim(); }).length;
+          totalEpSrv += epCount;
+          var badge = document.querySelector('[data-ep-srv-badge="' + i + ':' + j + '"]');
+          if (badge) badge.textContent = epCount + ' srv' + (eps[j].duration ? (' · ' + eps[j].duration + 'm') : '');
+        }
+      }
+      el('edStatMediaA').textContent = fmtNum(epsCount);
+      el('edStatMediaALbl').textContent = seasonsCount + (seasonsCount === 1 ? ' temp.' : ' temps.');
+      el('edStatMediaB').textContent = fmtNum(totalEpSrv);
+      el('edStatMediaBLbl').textContent = 'Servidores';
+      el('edMediaTabBtn').textContent = 'Temporadas y Episodios (' + epsCount + ')';
+      el('edSeriesTitle').textContent = 'Temporadas (' + seasonsCount + ') · ' + epsCount + ' episodios';
+    }
+  }
+
+  /* ---- Inputs generales -> Draft ---- */
+  function bindTextField(id, prop, extraFn) {
+    var node = el(id);
+    if (!node) return;
+    node.addEventListener('input', function() {
+      if (!state.editor.draft) return;
+      state.editor.draft[prop] = this.value;
+      if (extraFn) extraFn(this.value);
+      renderEditorPreview();
+    });
+  }
+
+  bindTextField('edTitle', 'title', function(val) {
+    if (state.editor.slugAuto) {
+      var s = slugify(val);
+      state.editor.draft.slug = s;
+      el('edSlug').value = s;
+    }
+    if (state.editor.mode === 'edit') {
+      el('edHeading').textContent = 'Editando: ' + (val || state.editor.targetSlug);
+    }
+  });
+  bindTextField('edOriginalTitle', 'originalTitle');
+  bindTextField('edSlug', 'slug', function() {
+    state.editor.slugAuto = false;
+    el('edSlugAuto').checked = false;
+  });
+  bindTextField('edYear', 'year');
+  bindTextField('edRating', 'rating');
+  bindTextField('edDuration', 'duration');
+  bindTextField('edImdbId', 'imdbId');
+  bindTextField('edGenres', 'genres');
+  bindTextField('edSynopsis', 'synopsis');
+  bindTextField('edCountries', 'countries');
+  bindTextField('edStudios', 'studios');
+  bindTextField('edCast', 'cast');
+  bindTextField('edTrailer', 'trailer');
+  bindTextField('edPoster', 'poster');
+  bindTextField('edHero', 'hero');
+  bindTextField('edUrl', 'url');
+
+  el('edSlugAuto').addEventListener('change', function() {
+    state.editor.slugAuto = this.checked;
+    if (this.checked && state.editor.draft) {
+      var s = slugify(state.editor.draft.title);
+      state.editor.draft.slug = s;
+      el('edSlug').value = s;
+      renderEditorPreview();
+    }
   });
 
+  var edTypeBtns = document.querySelectorAll('[data-ed-type]');
+  for (var eti = 0; eti < edTypeBtns.length; eti++) {
+    edTypeBtns[eti].addEventListener('click', function() {
+      if (!state.editor.draft) return;
+      var nextType = this.getAttribute('data-ed-type') === 'series' ? 'series' : 'movie';
+      state.editor.draft.type = nextType;
+      if (nextType === 'series' && state.editor.draft.seasons.length === 0) {
+        state.editor.draft.seasons.push({ number: 1, episodes: [] });
+      }
+      hydrateEditorFields();
+    });
+  }
+
+  el('edGenrePicks').addEventListener('click', function(e) {
+    var btn = e.target && e.target.closest ? e.target.closest('[data-add-genre]') : null;
+    if (!btn || !state.editor.draft) return;
+    var g = btn.getAttribute('data-add-genre');
+    var list = state.editor.draft.genres.split(',').map(function(x) { return x.trim(); }).filter(Boolean);
+    var exists = list.some(function(x) { return x.toLowerCase() === g.toLowerCase(); });
+    if (!exists) {
+      list.push(g);
+      state.editor.draft.genres = list.join(', ');
+      el('edGenres').value = state.editor.draft.genres;
+      renderEditorPreview();
+    }
+  });
+
+  /* ---- Servidores de Película ---- */
+  function renderServerRowHtml(srv, idx, scopeAttr) {
+    var langs = ['LAT', 'ESP', 'SUB', 'VOSE', 'ENG', 'JAP'];
+    var curLang = (srv.language || 'LAT').toUpperCase();
+    if (langs.indexOf(curLang) === -1) langs.push(curLang);
+    return '<div class="server-editor-row" ' + scopeAttr + ' data-srv-idx="' + idx + '">' +
+      '<input class="input input-sm" type="text" data-srv-field="name" value="' + esc(srv.name || '') + '" placeholder="Nombre (ej. Filemoon)">' +
+      '<input class="input input-sm mono" type="url" data-srv-field="url" value="' + esc(srv.url || '') + '" placeholder="https://…">' +
+      '<select class="select select-sm" data-srv-field="language">' +
+        langs.map(function(l) { return '<option value="' + esc(l) + '"' + (l === curLang ? ' selected' : '') + '>' + esc(l) + '</option>'; }).join('') +
+      '</select>' +
+      '<select class="select select-sm" data-srv-field="kind">' +
+        '<option value="stream"' + (srv.kind !== 'download' ? ' selected' : '') + '>Stream</option>' +
+        '<option value="download"' + (srv.kind === 'download' ? ' selected' : '') + '>Descarga</option>' +
+      '</select>' +
+      '<div class="action-group">' +
+        '<button type="button" class="btn btn-xs" data-srv-act="up" title="Subir">↑</button>' +
+        '<button type="button" class="btn btn-xs" data-srv-act="down" title="Bajar">↓</button>' +
+        '<button type="button" class="btn btn-danger btn-xs" data-srv-act="remove" title="Quitar">×</button>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderMovieServersEditor() {
+    var d = state.editor.draft;
+    var box = el('edMovieServersList');
+    if (!d || !box) return;
+    if (!d.servers.length) {
+      box.innerHTML = '<div class="notice">Sin servidores agregados todavía. Pulsa «+ Agregar servidor», usa «Pegado masivo» o descifra un enlace de embed69 arriba.</div>';
+      return;
+    }
+    box.innerHTML = d.servers.map(function(srv, idx) {
+      return renderServerRowHtml(srv, idx, 'data-movie-srv="1"');
+    }).join('');
+  }
+
+  el('edAddMovieServerBtn').addEventListener('click', function() {
+    if (!state.editor.draft) return;
+    state.editor.draft.servers.push({ name: '', url: '', language: 'LAT', kind: 'stream' });
+    renderMovieServersEditor();
+    renderEditorPreview();
+  });
+
+  el('edMovieBulkToggleBtn').addEventListener('click', function() {
+    el('edMovieBulkBox').hidden = !el('edMovieBulkBox').hidden;
+  });
+
+  el('edMovieBulkApplyBtn').addEventListener('click', function() {
+    if (!state.editor.draft) return;
+    var raw = el('edMovieBulkText').value || '';
+    var lang = el('edMovieBulkLang').value || 'LAT';
+    var kind = el('edMovieBulkKind').value === 'download' ? 'download' : 'stream';
+    var lines = raw.split(/\\r?\\n/).map(function(l) { return l.trim(); }).filter(function(l) { return /^https?:\\/\\//i.test(l); });
+    if (!lines.length) {
+      showToast('Pega al menos una URL válida (http:// o https://)', 'warn');
+      return;
+    }
+    var added = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var u = lines[i];
+      if (!state.editor.draft.servers.some(function(s) { return s.url === u; })) {
+        state.editor.draft.servers.push({ name: hostToServerName(u), url: u, language: lang, kind: kind });
+        added++;
+      }
+    }
+    el('edMovieBulkText').value = '';
+    el('edMovieBulkBox').hidden = true;
+    renderMovieServersEditor();
+    renderEditorPreview();
+    showToast('Agregados ' + added + ' servidores', 'ok');
+  });
+
+  el('edMovieEmbedBtn').addEventListener('click', function() {
+    var url = (el('edMovieEmbedUrl').value || '').trim();
+    if (!url || !state.editor.draft) {
+      showToast('Pega una URL de embed69.org/f/… primero', 'warn');
+      return;
+    }
+    var btn = this;
+    btn.disabled = true;
+    btn.textContent = 'Descifrando…';
+    api('/api/tools/resolve-embed', { method: 'POST', body: JSON.stringify({ url: url }) })
+      .then(parseJsonResponse)
+      .then(function(res) {
+        if (res.notFound || !Array.isArray(res.servers) || !res.servers.length) {
+          showToast('No se encontraron servidores disponibles en ese enlace', 'warn');
+          return;
+        }
+        var added = 0;
+        for (var i = 0; i < res.servers.length; i++) {
+          var sv = res.servers[i];
+          if (!state.editor.draft.servers.some(function(x) { return x.url === sv.url; })) {
+            state.editor.draft.servers.push({
+              name: sv.name || hostToServerName(sv.url),
+              url: sv.url,
+              language: (sv.language || 'LAT').toUpperCase(),
+              kind: sv.kind === 'download' ? 'download' : 'stream'
+            });
+            added++;
+          }
+        }
+        if (res.imdbId && !state.editor.draft.imdbId) {
+          state.editor.draft.imdbId = res.imdbId;
+          el('edImdbId').value = res.imdbId;
+        }
+        el('edMovieEmbedUrl').value = '';
+        renderMovieServersEditor();
+        renderEditorPreview();
+        showToast('Descifrados y agregados ' + added + ' servidores reales', 'ok');
+      })
+      .catch(function(err) { showToast('Error al descifrar: ' + err.message, 'error'); })
+      .finally(function() {
+        btn.disabled = false;
+        btn.textContent = 'Descifrar y agregar';
+      });
+  });
+
+  function handleServerListInput(e, list) {
+    var row = e.target && e.target.closest ? e.target.closest('.server-editor-row') : null;
+    if (!row) return;
+    var idx = Number(row.getAttribute('data-srv-idx'));
+    var field = e.target.getAttribute('data-srv-field');
+    if (!field || !list[idx]) return;
+    list[idx][field] = e.target.value;
+    if (field === 'url' && !list[idx].name && /^https?:\\/\\//i.test(e.target.value.trim())) {
+      list[idx].name = hostToServerName(e.target.value.trim());
+      var nameInp = row.querySelector('[data-srv-field="name"]');
+      if (nameInp) nameInp.value = list[idx].name;
+    }
+    renderEditorPreview();
+  }
+
+  function handleServerListAction(e, list, reRender) {
+    var btn = e.target && e.target.closest ? e.target.closest('[data-srv-act]') : null;
+    if (!btn) return;
+    var row = btn.closest('.server-editor-row');
+    if (!row) return;
+    var idx = Number(row.getAttribute('data-srv-idx'));
+    var act = btn.getAttribute('data-srv-act');
+    if (act === 'remove') {
+      list.splice(idx, 1);
+    } else if (act === 'up' && idx > 0) {
+      var tmpU = list[idx - 1];
+      list[idx - 1] = list[idx];
+      list[idx] = tmpU;
+    } else if (act === 'down' && idx < list.length - 1) {
+      var tmpD = list[idx + 1];
+      list[idx + 1] = list[idx];
+      list[idx] = tmpD;
+    }
+    reRender();
+    renderEditorPreview();
+  }
+
+  el('edMovieServersList').addEventListener('input', function(e) {
+    if (state.editor.draft) handleServerListInput(e, state.editor.draft.servers);
+  });
+  el('edMovieServersList').addEventListener('change', function(e) {
+    if (state.editor.draft) handleServerListInput(e, state.editor.draft.servers);
+  });
+  el('edMovieServersList').addEventListener('click', function(e) {
+    if (state.editor.draft) handleServerListAction(e, state.editor.draft.servers, renderMovieServersEditor);
+  });
+
+  /* ---- Temporadas y Episodios (Series) ---- */
+  function renderSeriesSeasonsEditor() {
+    var d = state.editor.draft;
+    var box = el('edSeasonsList');
+    if (!d || !box) return;
+    if (!d.seasons.length) {
+      box.innerHTML = '<div class="notice">Sin temporadas todavía. Pulsa «+ Nueva temporada» o «Generar lote».</div>';
+      return;
+    }
+
+    box.innerHTML = d.seasons.map(function(season, sIdx) {
+      var epsHtml = season.episodes.length
+        ? season.episodes.map(function(ep, eIdx) {
+            var epKey = sIdx + ':' + eIdx;
+            var isOpen = state.editor.openEpisodeKey === epKey;
+            var srvCount = (ep.servers || []).filter(function(sv) { return sv && sv.url && sv.url.trim(); }).length;
+            var bodyHtml = '';
+            if (isOpen) {
+              bodyHtml = '<div class="ep-editor-body">' +
+                '<div class="form-grid-3">' +
+                  '<div class="field-group"><label class="field-label">Episodio #</label><input class="input input-sm mono" type="number" min="1" data-ep-field="number" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.number) + '"></div>' +
+                  '<div class="field-group"><label class="field-label">Título del episodio</label><input class="input input-sm" type="text" data-ep-field="title" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.title) + '"></div>' +
+                  '<div class="field-group"><label class="field-label">Duración (min)</label><input class="input input-sm mono" type="number" min="1" data-ep-field="duration" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.duration || '') + '" placeholder="45"></div>' +
+                '</div>' +
+                '<div class="form-grid-2">' +
+                  '<div class="field-group"><label class="field-label">Imagen del episodio (URL)</label><input class="input input-sm" type="url" data-ep-field="image" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.image || '') + '" placeholder="Opcional"></div>' +
+                  '<div class="field-group" style="justify-content:flex-end"><label class="check-inline" style="min-height:34px"><input type="checkbox" data-ep-field="premiere" data-s="' + sIdx + '" data-e="' + eIdx + '"' + (ep.premiere ? ' checked' : '') + '><span>Marcar como estreno</span></label></div>' +
+                '</div>' +
+                '<div class="field-group"><label class="field-label">Descripción</label><textarea class="textarea" rows="2" style="min-height:60px" data-ep-field="description" data-s="' + sIdx + '" data-e="' + eIdx + '">' + esc(ep.description || '') + '</textarea></div>' +
+                '<div class="tool-box">' +
+                  '<p class="tool-box-title">Descifrar embed69 para S' + esc(season.number) + 'E' + esc(ep.number) + '</p>' +
+                  '<div class="row">' +
+                    '<input class="input input-sm" type="url" style="flex:1 1 200px" data-ep-embed-input="' + epKey + '" placeholder="https://embed69.org/f/tt…-1x01/">' +
+                    '<button type="button" class="btn btn-primary btn-xs" data-ep-embed-btn="1" data-s="' + sIdx + '" data-e="' + eIdx + '">Descifrar</button>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="row-between">' +
+                  '<span class="field-label">Servidores del episodio (' + ep.servers.length + ')</span>' +
+                  '<button type="button" class="btn btn-xs" data-ep-add-srv="1" data-s="' + sIdx + '" data-e="' + eIdx + '">+ Agregar servidor</button>' +
+                '</div>' +
+                '<div class="server-editor-list" data-ep-srv-list="1" data-s="' + sIdx + '" data-e="' + eIdx + '">' +
+                  (ep.servers.length
+                    ? ep.servers.map(function(sv, svIdx) {
+                        return renderServerRowHtml(sv, svIdx, 'data-s="' + sIdx + '" data-e="' + eIdx + '"');
+                      }).join('')
+                    : '<div class="notice">Sin servidores aún para este episodio.</div>') +
+                '</div>' +
+              '</div>';
+            }
+
+            return '<div class="ep-editor-card">' +
+              '<div class="ep-editor-head">' +
+                '<div><span class="mono" style="font-weight:600">E' + String(ep.number).padStart(2, '0') + '</span> <strong>' + esc(ep.title || ('Episodio ' + ep.number)) + '</strong>' +
+                '<span class="field-hint" data-ep-srv-badge="' + epKey + '" style="margin-left:8px">' + srvCount + ' srv' + (ep.duration ? (' · ' + ep.duration + 'm') : '') + '</span></div>' +
+                '<div class="action-group">' +
+                  '<button type="button" class="btn btn-xs" data-ep-toggle="' + epKey + '">' + (isOpen ? 'Cerrar' : 'Editar / Servidores') + '</button>' +
+                  '<button type="button" class="btn btn-danger btn-xs" data-ep-del="1" data-s="' + sIdx + '" data-e="' + eIdx + '">Eliminar</button>' +
+                '</div>' +
+              '</div>' +
+              bodyHtml +
+            '</div>';
+          }).join('')
+        : '<div class="notice">Esta temporada no tiene episodios todavía. Pulsa «+ Episodio».</div>';
+
+      return '<div class="season-editor-card">' +
+        '<div class="season-editor-head">' +
+          '<div><strong>Temporada ' + esc(season.number) + '</strong> <span class="field-hint">· ' + season.episodes.length + ' episodios</span></div>' +
+          '<div class="action-group">' +
+            '<button type="button" class="btn btn-primary btn-xs" data-season-add-ep="' + sIdx + '">+ Episodio</button>' +
+            '<button type="button" class="btn btn-danger btn-xs" data-season-del="' + sIdx + '">Eliminar temporada</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="season-editor-body">' + epsHtml + '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  el('edAddSeasonBtn').addEventListener('click', function() {
+    if (!state.editor.draft) return;
+    var maxNum = 0;
+    for (var i = 0; i < state.editor.draft.seasons.length; i++) {
+      if (state.editor.draft.seasons[i].number > maxNum) maxNum = state.editor.draft.seasons[i].number;
+    }
+    state.editor.draft.seasons.push({ number: maxNum + 1, episodes: [] });
+    renderSeriesSeasonsEditor();
+    renderEditorPreview();
+  });
+
+  el('edBatchEpToggleBtn').addEventListener('click', function() {
+    el('edBatchEpBox').hidden = !el('edBatchEpBox').hidden;
+  });
+
+  el('edBatchApplyBtn').addEventListener('click', function() {
+    if (!state.editor.draft) return;
+    var sNum = Math.max(1, Math.floor(Number(el('edBatchSeason').value || 1)));
+    var fromEp = Math.max(1, Math.floor(Number(el('edBatchFrom').value || 1)));
+    var toEp = Math.max(fromEp, Math.min(fromEp + 199, Math.floor(Number(el('edBatchTo').value || fromEp))));
+    var dur = el('edBatchDuration').value ? String(Math.floor(Number(el('edBatchDuration').value))) : '';
+
+    var season = null;
+    for (var i = 0; i < state.editor.draft.seasons.length; i++) {
+      if (state.editor.draft.seasons[i].number === sNum) { season = state.editor.draft.seasons[i]; break; }
+    }
+    if (!season) {
+      season = { number: sNum, episodes: [] };
+      state.editor.draft.seasons.push(season);
+      state.editor.draft.seasons.sort(function(a, b) { return a.number - b.number; });
+    }
+    var added = 0;
+    for (var n = fromEp; n <= toEp; n++) {
+      if (!season.episodes.some(function(e) { return e.number === n; })) {
+        season.episodes.push({
+          season: sNum,
+          number: n,
+          title: 'Episodio ' + n,
+          description: '',
+          image: '',
+          duration: dur,
+          premiere: false,
+          imdbId: '',
+          servers: []
+        });
+        added++;
+      }
+    }
+    season.episodes.sort(function(a, b) { return a.number - b.number; });
+    el('edBatchEpBox').hidden = true;
+    renderSeriesSeasonsEditor();
+    renderEditorPreview();
+    showToast('Generados ' + added + ' episodios en Temporada ' + sNum, 'ok');
+  });
+
+  el('edSeasonsList').addEventListener('input', function(e) {
+    if (!state.editor.draft) return;
+    var target = e.target;
+    if (target.hasAttribute('data-ep-field')) {
+      var sIdx = Number(target.getAttribute('data-s'));
+      var eIdx = Number(target.getAttribute('data-e'));
+      var ep = state.editor.draft.seasons[sIdx] && state.editor.draft.seasons[sIdx].episodes[eIdx];
+      if (!ep) return;
+      var field = target.getAttribute('data-ep-field');
+      if (field === 'premiere') ep.premiere = target.checked;
+      else if (field === 'number') ep.number = Math.max(1, Math.floor(Number(target.value || 1)));
+      else ep[field] = target.value;
+      renderEditorPreview();
+      return;
+    }
+    var srvList = target.closest && target.closest('[data-ep-srv-list]');
+    if (srvList) {
+      var sI = Number(srvList.getAttribute('data-s'));
+      var eI = Number(srvList.getAttribute('data-e'));
+      var epObj = state.editor.draft.seasons[sI] && state.editor.draft.seasons[sI].episodes[eI];
+      if (epObj) handleServerListInput(e, epObj.servers);
+    }
+  });
+
+  el('edSeasonsList').addEventListener('change', function(e) {
+    if (!state.editor.draft) return;
+    var target = e.target;
+    if (target.hasAttribute('data-ep-field') && target.getAttribute('data-ep-field') === 'premiere') {
+      var sIdx = Number(target.getAttribute('data-s'));
+      var eIdx = Number(target.getAttribute('data-e'));
+      var ep = state.editor.draft.seasons[sIdx] && state.editor.draft.seasons[sIdx].episodes[eIdx];
+      if (ep) ep.premiere = target.checked;
+      return;
+    }
+    var srvList = target.closest && target.closest('[data-ep-srv-list]');
+    if (srvList) {
+      var sI = Number(srvList.getAttribute('data-s'));
+      var eI = Number(srvList.getAttribute('data-e'));
+      var epObj = state.editor.draft.seasons[sI] && state.editor.draft.seasons[sI].episodes[eI];
+      if (epObj) handleServerListInput(e, epObj.servers);
+    }
+  });
+
+  el('edSeasonsList').addEventListener('click', function(e) {
+    if (!state.editor.draft) return;
+    var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!btn) return;
+
+    if (btn.hasAttribute('data-season-add-ep')) {
+      var si = Number(btn.getAttribute('data-season-add-ep'));
+      var season = state.editor.draft.seasons[si];
+      if (!season) return;
+      var maxE = 0;
+      for (var i = 0; i < season.episodes.length; i++) {
+        if (season.episodes[i].number > maxE) maxE = season.episodes[i].number;
+      }
+      var nextNum = maxE + 1;
+      season.episodes.push({
+        season: season.number,
+        number: nextNum,
+        title: 'Episodio ' + nextNum,
+        description: '',
+        image: '',
+        duration: '',
+        premiere: false,
+        imdbId: '',
+        servers: []
+      });
+      state.editor.openEpisodeKey = si + ':' + (season.episodes.length - 1);
+      renderSeriesSeasonsEditor();
+      renderEditorPreview();
+      return;
+    }
+
+    if (btn.hasAttribute('data-season-del')) {
+      var sDel = Number(btn.getAttribute('data-season-del'));
+      state.editor.draft.seasons.splice(sDel, 1);
+      state.editor.openEpisodeKey = '';
+      renderSeriesSeasonsEditor();
+      renderEditorPreview();
+      return;
+    }
+
+    if (btn.hasAttribute('data-ep-toggle')) {
+      var k = btn.getAttribute('data-ep-toggle');
+      state.editor.openEpisodeKey = state.editor.openEpisodeKey === k ? '' : k;
+      renderSeriesSeasonsEditor();
+      return;
+    }
+
+    if (btn.hasAttribute('data-ep-del')) {
+      var sD = Number(btn.getAttribute('data-s'));
+      var eD = Number(btn.getAttribute('data-e'));
+      if (state.editor.draft.seasons[sD]) {
+        state.editor.draft.seasons[sD].episodes.splice(eD, 1);
+        state.editor.openEpisodeKey = '';
+        renderSeriesSeasonsEditor();
+        renderEditorPreview();
+      }
+      return;
+    }
+
+    if (btn.hasAttribute('data-ep-add-srv')) {
+      var sA = Number(btn.getAttribute('data-s'));
+      var eA = Number(btn.getAttribute('data-e'));
+      var epTarget = state.editor.draft.seasons[sA] && state.editor.draft.seasons[sA].episodes[eA];
+      if (epTarget) {
+        epTarget.servers.push({ name: '', url: '', language: 'LAT', kind: 'stream' });
+        renderSeriesSeasonsEditor();
+        renderEditorPreview();
+      }
+      return;
+    }
+
+    if (btn.hasAttribute('data-ep-embed-btn')) {
+      var sE = Number(btn.getAttribute('data-s'));
+      var eE = Number(btn.getAttribute('data-e'));
+      var epEmb = state.editor.draft.seasons[sE] && state.editor.draft.seasons[sE].episodes[eE];
+      var inp = el('edSeasonsList').querySelector('[data-ep-embed-input="' + sE + ':' + eE + '"]');
+      var rawUrl = inp ? inp.value.trim() : '';
+      if (!epEmb || !rawUrl) {
+        showToast('Pega la URL de embed69 del episodio', 'warn');
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = 'Descifrando…';
+      api('/api/tools/resolve-embed', { method: 'POST', body: JSON.stringify({ url: rawUrl }) })
+        .then(parseJsonResponse)
+        .then(function(res) {
+          if (res.notFound || !Array.isArray(res.servers) || !res.servers.length) {
+            showToast('No se hallaron servidores en ese embed', 'warn');
+            return;
+          }
+          var added = 0;
+          for (var j = 0; j < res.servers.length; j++) {
+            var sv = res.servers[j];
+            if (!epEmb.servers.some(function(x) { return x.url === sv.url; })) {
+              epEmb.servers.push({
+                name: sv.name || hostToServerName(sv.url),
+                url: sv.url,
+                language: (sv.language || 'LAT').toUpperCase(),
+                kind: sv.kind === 'download' ? 'download' : 'stream'
+              });
+              added++;
+            }
+          }
+          renderSeriesSeasonsEditor();
+          renderEditorPreview();
+          showToast('Agregados ' + added + ' servidores reales al episodio', 'ok');
+        })
+        .catch(function(err) { showToast('Error: ' + err.message, 'error'); })
+        .finally(function() {
+          btn.disabled = false;
+          btn.textContent = 'Descifrar';
+        });
+      return;
+    }
+
+    if (btn.hasAttribute('data-srv-act')) {
+      var listWrap = btn.closest('[data-ep-srv-list]');
+      if (listWrap) {
+        var sS = Number(listWrap.getAttribute('data-s'));
+        var eS = Number(listWrap.getAttribute('data-e'));
+        var epS = state.editor.draft.seasons[sS] && state.editor.draft.seasons[sS].episodes[eS];
+        if (epS) handleServerListAction(e, epS.servers, renderSeriesSeasonsEditor);
+      }
+    }
+  });
+
+  /* ---- Herramienta Auto-completar desde URL Pelisplushd ---- */
+  el('edImportUrlBtn').addEventListener('click', function() {
+    var url = (el('edImportUrlInput').value || '').trim();
+    if (!url) {
+      showToast('Pega una URL de pelisplushd.bz/pelicula/… o /serie/…', 'warn');
+      return;
+    }
+    var btn = this;
+    btn.disabled = true;
+    btn.textContent = 'Extrayendo ficha…';
+    showEditorNotice('', '');
+    api('/api/tools/import-url', { method: 'POST', body: JSON.stringify({ url: url }) })
+      .then(parseJsonResponse)
+      .then(function(res) {
+        if (!res || !res.title) throw new Error('Respuesta incompleta');
+        state.editor.draft = titleToDraft(res.title);
+        state.editor.slugAuto = false;
+        hydrateEditorFields();
+        showToast('Ficha importada al formulario — revisa y guarda', 'ok');
+      })
+      .catch(function(err) {
+        showEditorNotice('No se pudo importar desde la URL: ' + err.message, 'error');
+      })
+      .finally(function() {
+        btn.disabled = false;
+        btn.textContent = 'Importar metadatos';
+      });
+  });
+
+  /* ---- Tab JSON bidireccional ---- */
+  el('edCopyJsonBtn').addEventListener('click', function() {
+    copyText(el('edJsonTextarea').value, this);
+  });
+
+  el('edApplyJsonBtn').addEventListener('click', function() {
+    try {
+      var parsed = JSON.parse(el('edJsonTextarea').value);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Debe ser un objeto JSON.');
+      }
+      state.editor.draft = titleToDraft(parsed);
+      state.editor.slugAuto = false;
+      hydrateEditorFields();
+      showToast('JSON aplicado al formulario correctamente', 'ok');
+      setEditorTab('general');
+    } catch (err) {
+      showEditorNotice('JSON inválido: ' + err.message, 'error');
+    }
+  });
+
+  /* ---- Guardar / Eliminar desde Editor Studio ---- */
+  function saveEditor(createAnother) {
+    if (!state.editor.draft || state.editor.saving) return;
+    if (state.editor.tab === 'json') {
+      try {
+        var parsedJson = JSON.parse(el('edJsonTextarea').value);
+        state.editor.draft = titleToDraft(parsedJson);
+      } catch (err) {
+        showEditorNotice('Corrige el JSON antes de guardar: ' + err.message, 'error');
+        return;
+      }
+    }
+
+    var d = state.editor.draft;
+    if (!d.title.trim()) {
+      showEditorNotice('El título principal es obligatorio.', 'error');
+      setEditorTab('general');
+      el('edTitle').focus();
+      return;
+    }
+
+    var payload = draftToApiPayload(d);
+    var isEdit = state.editor.mode === 'edit' && state.editor.targetType && state.editor.targetSlug;
+    var endpoint = isEdit
+      ? ('/api/title/' + encodeURIComponent(state.editor.targetType) + '/' + encodeURIComponent(state.editor.targetSlug))
+      : '/api/titles';
+    var method = isEdit ? 'PUT' : 'POST';
+
+    state.editor.saving = true;
+    el('edSaveBtn').disabled = true;
+    el('edSaveNewBtn').disabled = true;
+    showEditorNotice('', '');
+
+    api(endpoint, { method: method, body: JSON.stringify(payload) })
+      .then(parseJsonResponse)
+      .then(function(res) {
+        var saved = res.title;
+        showToast(isEdit ? ('Guardado: ' + saved.title) : ('Publicado: ' + saved.title), 'ok');
+        loadStatus();
+        loadGenres();
+        hydrateDynamicEndpoints();
+        if (createAnother) {
+          openEditorCreate(saved.type);
+        } else {
+          state.editor.mode = 'edit';
+          state.editor.targetType = saved.type;
+          state.editor.targetSlug = saved.slug;
+          state.editor.slugAuto = false;
+          state.editor.draft = titleToDraft(saved);
+          hydrateEditorFields();
+          showEditorNotice('Cambios publicados en D1 y KV (' + saved.type + ':' + saved.slug + ').', 'ok');
+        }
+      })
+      .catch(function(err) {
+        showEditorNotice(err.message, 'error');
+        showToast(err.message, 'error');
+      })
+      .finally(function() {
+        state.editor.saving = false;
+        el('edSaveBtn').disabled = false;
+        el('edSaveNewBtn').disabled = false;
+      });
+  }
+
+  el('edSaveBtn').addEventListener('click', function() { saveEditor(false); });
+  el('edSaveNewBtn').addEventListener('click', function() { saveEditor(true); });
+  el('edCancelBtn').addEventListener('click', function() { setView('explorer'); });
+  el('edDeleteBtn').addEventListener('click', function() {
+    if (state.editor.mode === 'edit' && state.editor.targetType && state.editor.targetSlug) {
+      confirmAndDeleteTitle(state.editor.targetType, state.editor.targetSlug, state.editor.draft ? state.editor.draft.title : state.editor.targetSlug);
+    }
+  });
+
+  /* ---- Inspector de ficha (Modal) ---- */
   function openTitleDetail(type, slug) {
     el('detailModal').hidden = false;
     el('modalTitle').textContent = 'Cargando ficha…';
     el('modalMeta').textContent = '';
     el('modalBody').innerHTML = '<div class="notice">Consultando /api/title/' + esc(type) + '/' + esc(slug) + '…</div>';
+    state.detail.data = null;
     state.detail.tab = 'structured';
     state.detail.langFilter = '';
     state.detail.kindFilter = '';
@@ -990,12 +2330,7 @@ export const ADMIN_SCRIPT = `
     el('tabJsonBtn').setAttribute('aria-pressed', 'false');
 
     api('/api/title/' + encodeURIComponent(type) + '/' + encodeURIComponent(slug), { method: 'GET' })
-      .then(function(r) {
-        return r.json().then(function(j) {
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          return j;
-        });
-      })
+      .then(parseJsonResponse)
       .then(function(title) {
         state.detail.data = title;
         renderTitleDetail();
@@ -1005,6 +2340,13 @@ export const ADMIN_SCRIPT = `
         el('modalBody').innerHTML = '<div class="notice notice-error">' + esc(err.message) + '</div>';
       });
   }
+
+  el('modalEditBtn').addEventListener('click', function() {
+    if (!state.detail.data) return;
+    var t = state.detail.data;
+    closeModal();
+    openEditorEdit(t.type, t.slug);
+  });
 
   function isWrapperUrl(u) {
     return typeof u === 'string' && /(?:^|\\.)(?:embed69|xupalace)\\.[a-z]{2,}/i.test(u);
@@ -1016,9 +2358,7 @@ export const ADMIN_SCRIPT = `
       if (kindFilter && (s.kind || 'stream') !== kindFilter) return false;
       return true;
     });
-    if (!list.length) {
-      return '<div class="notice">No hay servidores reales para este filtro.</div>';
-    }
+    if (!list.length) return '<div class="notice">No hay servidores reales para este filtro.</div>';
     return '<div class="table-wrap"><table><thead><tr><th>Servidor</th><th>Idioma</th><th>Tipo</th><th>URL directa</th><th class="col-actions">Acción</th></tr></thead><tbody>' +
       list.map(function(s) {
         var isDl = s.kind === 'download';
@@ -1030,7 +2370,7 @@ export const ADMIN_SCRIPT = `
           '<td><span class="srv-lang" title="' + esc(langTitle) + '">' + esc(langCode) + '</span></td>' +
           '<td><span class="' + (isDl ? 'srv-kind-download' : 'srv-kind-stream') + '">' + (isDl ? 'Descarga' : 'Stream') + '</span></td>' +
           '<td class="srv-url-cell"><a href="' + esc(s.url) + '" target="_blank" rel="noopener">' + esc(s.url) + '</a></td>' +
-          '<td class="col-actions"><button type="button" class="btn btn-sm" data-copy-url="' + esc(s.url) + '">Copiar</button></td>' +
+          '<td class="col-actions"><button type="button" class="btn btn-xs" data-copy-url="' + esc(s.url) + '">Copiar</button></td>' +
         '</tr>';
       }).join('') +
       '</tbody></table></div>';
@@ -1046,12 +2386,7 @@ export const ADMIN_SCRIPT = `
 
     var qs = forceRefresh ? '?refresh=1' : '';
     api('/api/episode/' + encodeURIComponent(t.slug) + '/' + encodeURIComponent(seasonNum) + '/' + encodeURIComponent(epNum) + qs, { method: 'GET' })
-      .then(function(r) {
-        return r.json().then(function(j) {
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          return j;
-        });
-      })
+      .then(parseJsonResponse)
       .then(function(epData) {
         if (state.detail.data && state.detail.data.slug === t.slug) {
           var seasons = state.detail.data.seasons || [];
@@ -1073,13 +2408,9 @@ export const ADMIN_SCRIPT = `
           }
         }
       })
-      .catch(function(err) {
-        state.detail.loadingEpisodes[key] = 'error:' + err.message;
-      })
+      .catch(function(err) { state.detail.loadingEpisodes[key] = 'error:' + err.message; })
       .finally(function() {
-        if (state.detail.loadingEpisodes[key] === true) {
-          delete state.detail.loadingEpisodes[key];
-        }
+        if (state.detail.loadingEpisodes[key] === true) delete state.detail.loadingEpisodes[key];
         renderTitleDetail();
       });
   }
@@ -1091,12 +2422,7 @@ export const ADMIN_SCRIPT = `
     if (btn) { btn.disabled = true; btn.textContent = 'Resolviendo…'; }
     var qs = forceRefresh ? '?refresh=1' : '';
     api('/api/title/movie/' + encodeURIComponent(t.slug) + '/servers' + qs, { method: 'GET' })
-      .then(function(r) {
-        return r.json().then(function(j) {
-          if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-          return j;
-        });
-      })
+      .then(parseJsonResponse)
       .then(function(res) {
         if (state.detail.data && state.detail.data.slug === t.slug) {
           state.detail.data.servers = Array.isArray(res.servers) ? res.servers : [];
@@ -1116,9 +2442,9 @@ export const ADMIN_SCRIPT = `
     var parts = [
       t.type === 'series' ? 'Serie' : 'Película',
       t.year ? String(t.year) : 'Sin año',
-      t.rating && t.rating.value != null ? ('IMDb ' + t.rating.value + '/10') : 'Sin rating',
-      'ID ' + t.id
+      t.rating && t.rating.value != null ? ('Rating ' + t.rating.value + '/10') : 'Sin rating'
     ];
+    if (t.id != null) parts.push('ID ' + t.id);
     if (t.imdbId) parts.push(t.imdbId);
     el('modalMeta').innerHTML = parts.map(function(p) { return '<span>' + esc(p) + '</span>'; }).join('<span aria-hidden="true">·</span>');
 
@@ -1137,10 +2463,10 @@ export const ADMIN_SCRIPT = `
         '<div class="detail-poster-fallback" style="display:none">Sin portada</div>'
       : '<div class="detail-poster-fallback">Sin portada</div>';
 
-    var genres = (t.genres || []).map(function(g) { return g.name; }).join(' · ') || '—';
-    var directors = (t.directors || []).map(function(d) { return d.name; }).join(', ') || '—';
-    var cast = (t.cast || []).slice(0, 8).map(function(c) { return c.name; }).join(', ') || '—';
-    var countries = (t.countries || []).map(function(c) { return c.name; }).join(', ') || '—';
+    var genres = namesToCsv(t.genres).replace(/, /g, ' · ') || '—';
+    var studios = namesToCsv(t.productionCompanies || t.studios) || '—';
+    var cast = (t.cast || []).slice(0, 8).map(function(c) { return typeof c === 'string' ? c : c.name; }).filter(Boolean).join(', ') || '—';
+    var countries = namesToCsv(t.countries) || '—';
 
     var serversHtml = '';
     if (t.type === 'movie') {
@@ -1171,8 +2497,7 @@ export const ADMIN_SCRIPT = `
         '<div class="srv-toolbar">' +
           '<h3 class="panel-title">Servidores reales (' + movieServers.length + ')</h3>' +
           '<div class="row">' +
-            langControls +
-            kindControls +
+            langControls + kindControls +
             '<button type="button" class="btn btn-sm" id="resolveMovieServersBtn" data-resolve-movie="' + (hasUnresolved ? '0' : '1') + '">' + (hasUnresolved ? 'Resolver servidores' : 'Actualizar') + '</button>' +
           '</div>' +
         '</div>' +
@@ -1182,7 +2507,7 @@ export const ADMIN_SCRIPT = `
 
     var seasonsHtml = '';
     if (Array.isArray(t.seasons) && t.seasons.length > 0) {
-      seasonsHtml = '<div><h3 class="panel-title" style="margin-bottom:8px">Temporadas y servidores por episodio (' + t.seasons.length + ' · ' + fmtNum(t.episodesCount) + ' episodios)</h3>' +
+      seasonsHtml = '<div><h3 class="panel-title" style="margin-bottom:8px">Temporadas y episodios (' + t.seasons.length + ' · ' + fmtNum(t.episodesCount) + ' episodios)</h3>' +
         '<div style="display:flex;flex-direction:column;gap:8px">' +
         t.seasons.map(function(s, idx) {
           return '<details class="season-block"' + (idx === 0 ? ' open' : '') + '>' +
@@ -1213,7 +2538,7 @@ export const ADMIN_SCRIPT = `
                   '<span><span class="mono">E' + String(ep.number).padStart(2, '0') + '</span> ' + esc(ep.title || ('Episodio ' + ep.number)) + '</span>' +
                   '<span class="ep-meta">' +
                     '<span class="mono" style="color:var(--ink-muted)">' + (srvCount ? (srvCount + ' srv') : 'bajo demanda') + (ep.duration ? (' · ' + ep.duration + 'm') : '') + '</span>' +
-                    '<button type="button" class="btn btn-sm" data-ep-season="' + esc(ep.season) + '" data-ep-num="' + esc(ep.number) + '" data-ep-needs="' + (needsResolve ? '1' : '0') + '"' + (loadState === true ? ' disabled' : '') + '>' + esc(btnLabel) + '</button>' +
+                    '<button type="button" class="btn btn-xs" data-ep-season="' + esc(ep.season) + '" data-ep-num="' + esc(ep.number) + '" data-ep-needs="' + (needsResolve ? '1' : '0') + '"' + (loadState === true ? ' disabled' : '') + '>' + esc(btnLabel) + '</button>' +
                   '</span>' +
                 '</div>' +
                 panelHtml +
@@ -1230,17 +2555,15 @@ export const ADMIN_SCRIPT = `
           (t.originalTitle ? '<p style="margin:0 0 8px;font-size:13px;color:var(--ink-muted)">Título original: ' + esc(t.originalTitle) + '</p>' : '') +
           '<p style="margin:0 0 12px;color:var(--ink-secondary)">' + esc(t.synopsis || 'Sin sinopsis disponible.') + '</p>' +
           '<div class="meta-line">' +
-            '<a href="' + esc(t.url) + '" target="_blank" rel="noopener">Abrir ficha origen</a>' +
-            '<span aria-hidden="true">·</span>' +
+            (t.url ? '<a href="' + esc(t.url) + '" target="_blank" rel="noopener">Abrir origen</a><span aria-hidden="true">·</span>' : '') +
             '<a href="/api/title/' + encodeURIComponent(t.type) + '/' + encodeURIComponent(t.slug) + '/servers" target="_blank" rel="noopener">JSON servidores</a>' +
-            (t.views != null ? '<span aria-hidden="true">·</span><span class="tabular">' + fmtNum(t.views) + ' vistas</span>' : '') +
-            '<span aria-hidden="true">·</span><span class="mono">checksum ' + esc(t.checksum) + '</span>' +
+            (t.duration ? '<span aria-hidden="true">·</span><span class="tabular">' + esc(t.duration) + ' min</span>' : '') +
           '</div>' +
         '</div>' +
       '</div>' +
       '<div class="kv-grid">' +
         '<div><span class="kv-label">Géneros</span><span class="kv-val">' + esc(genres) + '</span></div>' +
-        '<div><span class="kv-label">Dirección</span><span class="kv-val">' + esc(directors) + '</span></div>' +
+        '<div><span class="kv-label">Estudios</span><span class="kv-val">' + esc(studios) + '</span></div>' +
         '<div><span class="kv-label">País</span><span class="kv-val">' + esc(countries) + '</span></div>' +
         '<div><span class="kv-label">Reparto</span><span class="kv-val">' + esc(cast) + '</span></div>' +
       '</div>' +
@@ -1251,30 +2574,11 @@ export const ADMIN_SCRIPT = `
   el('modalBody').addEventListener('click', function(e) {
     var btn = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!btn) return;
-
     var copyUrl = btn.getAttribute('data-copy-url');
-    if (copyUrl) {
-      copyText(copyUrl, btn);
-      return;
-    }
-
-    if (btn.hasAttribute('data-srv-lang')) {
-      state.detail.langFilter = btn.getAttribute('data-srv-lang') || '';
-      renderTitleDetail();
-      return;
-    }
-
-    if (btn.hasAttribute('data-srv-kind')) {
-      state.detail.kindFilter = btn.getAttribute('data-srv-kind') || '';
-      renderTitleDetail();
-      return;
-    }
-
-    if (btn.hasAttribute('data-resolve-movie')) {
-      refreshMovieServers(btn.getAttribute('data-resolve-movie') === '1');
-      return;
-    }
-
+    if (copyUrl) { copyText(copyUrl, btn); return; }
+    if (btn.hasAttribute('data-srv-lang')) { state.detail.langFilter = btn.getAttribute('data-srv-lang') || ''; renderTitleDetail(); return; }
+    if (btn.hasAttribute('data-srv-kind')) { state.detail.kindFilter = btn.getAttribute('data-srv-kind') || ''; renderTitleDetail(); return; }
+    if (btn.hasAttribute('data-resolve-movie')) { refreshMovieServers(btn.getAttribute('data-resolve-movie') === '1'); return; }
     if (btn.hasAttribute('data-ep-season')) {
       var s = Number(btn.getAttribute('data-ep-season'));
       var n = Number(btn.getAttribute('data-ep-num'));
@@ -1307,16 +2611,20 @@ export const ADMIN_SCRIPT = `
     renderTitleDetail();
   });
 
-  function closeModal() {
-    el('detailModal').hidden = true;
-  }
-
+  function closeModal() { el('detailModal').hidden = true; }
   el('closeModalBtn').addEventListener('click', closeModal);
-  el('detailModal').addEventListener('click', function(e) {
-    if (e.target === this) closeModal();
-  });
+  el('detailModal').addEventListener('click', function(e) { if (e.target === this) closeModal(); });
+
+  /* ---- Atajos de teclado globales ---- */
   document.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape' && !el('detailModal').hidden) closeModal();
+    if (e.key === 'Escape') {
+      if (!el('confirmModal').hidden) { closeConfirm(false); return; }
+      if (!el('detailModal').hidden) { closeModal(); return; }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && state.view === 'editor') {
+      e.preventDefault();
+      saveEditor(false);
+    }
   });
 
   /* ---- Artefactos y Cobertura ---- */
@@ -1331,13 +2639,13 @@ export const ADMIN_SCRIPT = `
       var seriesTotal = meta.counts.series || 0;
       var rows = [
         { label: 'Con sinopsis', count: meta.coverage.withSynopsis, den: total },
-        { label: 'Con rating IMDb', count: meta.coverage.withRating, den: total },
+        { label: 'Con rating', count: meta.coverage.withRating, den: total },
         { label: 'Con portada', count: meta.coverage.withPoster, den: total },
         { label: 'Con ID interno', count: meta.coverage.withId, den: total },
         { label: 'Series con episodios', count: meta.coverage.withEpisodes, den: seriesTotal }
       ];
       metersEl.innerHTML = rows.map(function(row) {
-        var pct = row.den > 0 ? Math.round((row.count / row.den) * 100) : 0;
+        var pct = row.den > 0 ? Math.min(100, Math.round((row.count / row.den) * 100)) : 0;
         return '<div class="meter-row">' +
           '<div class="meter-head"><span>' + esc(row.label) + '</span>' +
           '<span class="mono">' + fmtNum(row.count) + '/' + fmtNum(row.den) + ' (' + pct + '%)</span></div>' +
@@ -1358,8 +2666,8 @@ export const ADMIN_SCRIPT = `
           '<td class="col-num">' + esc(fmtBytes(file.bytes)) + '</td>' +
           '<td class="mono" style="font-size:12px;color:var(--ink-secondary)">' + esc(String(file.sha256 || '').slice(0, 24)) + '…</td>' +
           '<td class="col-actions">' +
-            '<a class="btn btn-sm" href="' + esc(href) + '" download="' + esc(shortName) + '">Descargar</a> ' +
-            '<button type="button" class="btn btn-sm" data-copy-sha="' + esc(file.sha256) + '">Copiar SHA</button>' +
+            '<a class="btn btn-xs" href="' + esc(href) + '" download="' + esc(shortName) + '">Descargar</a> ' +
+            '<button type="button" class="btn btn-xs" data-copy-sha="' + esc(file.sha256) + '">Copiar SHA</button>' +
           '</td>' +
         '</tr>';
       }).join('');
@@ -1369,20 +2677,20 @@ export const ADMIN_SCRIPT = `
   }
 
   el('manifestTableBody').addEventListener('click', function(e) {
-    var btn = e.target;
-    if (!btn || btn.tagName !== 'BUTTON') return;
+    var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!btn) return;
     var sha = btn.getAttribute('data-copy-sha');
     if (sha) copyText(sha, btn);
   });
 
-  /* ---- Consola API ---- */
+  /* ---- Consola API & Snippets ---- */
   function renderEndpointList(sampleEndpoints) {
     var list = PUBLIC_ENDPOINTS.concat(Array.isArray(sampleEndpoints) ? sampleEndpoints : []);
     el('endpointList').innerHTML = list.map(function(ep) {
       return '<div class="endpoint-item">' +
         '<div style="min-width:0"><span class="endpoint-path">GET ' + esc(ep.path) + '</span>' +
         '<span class="endpoint-desc">' + esc(ep.desc) + '</span></div>' +
-        '<button type="button" class="btn btn-sm" data-test-ep="' + esc(ep.path) + '">Probar</button>' +
+        '<button type="button" class="btn btn-xs" data-test-ep="' + esc(ep.path) + '">Probar</button>' +
       '</div>';
     }).join('');
 
@@ -1390,23 +2698,25 @@ export const ADMIN_SCRIPT = `
     var fetchEl = el('fetchSnippet');
     if (fetchEl) {
       fetchEl.textContent =
-        '// Desde cualquier dominio, app web o móvil (CORS abierto *)\\n' +
-        'const res = await fetch("' + origin + '/api/search?limit=20");\\n' +
+        '// Lectura con filtros (CORS abierto *)\\n' +
+        'const res = await fetch("' + origin + '/api/search?genre=Accion&sort=rating&limit=20");\\n' +
         'const { items, hasMore } = await res.json();\\n' +
-        '// Servidores reales de una película o episodio:\\n' +
-        'const srv = await fetch("' + origin + '/api/title/movie/" + items[0].slug + "/servers").then(r => r.json());';
+        '// Crear una película o serie por API:\\n' +
+        'await fetch("' + origin + '/api/titles", {\\n' +
+        '  method: "POST",\\n' +
+        '  headers: { "Content-Type": "application/json" },\\n' +
+        '  body: JSON.stringify({ type: "movie", title: "Mi Película", year: 2026, servers: [] })\\n' +
+        '});';
     }
     var localEl = el('localCliSnippet');
     if (localEl) {
       localEl.textContent =
-        '# 1. Catálogo completo ultra rápido + publicar directo a Cloudflare KV (0 requests al Worker)\\n' +
-        'npm run scrape -- --mode=fast --publish=cf\\n' +
-        '# 2. Incluir servidores reales descifrados de todas las películas\\n' +
-        'npm run scrape -- --mode=lite --publish=cf\\n' +
-        '# 3. Actualizar solo títulos nuevos en segundos (incremental)\\n' +
-        'npm run scrape -- --mode=fast --incremental --publish=cf\\n' +
-        '# 4. O publicar un out/ ya generado hacia este servidor por HTTP\\n' +
-        'node scripts/publish-cf.mjs --dir=out --url=' + origin;
+        '# 1. Catálogo completo con todos los episodios y servidores reales (0 cuota Cloudflare)\\n' +
+        'npm run scrape -- --mode=full --publish=cf\\n' +
+        '# 2. Actualizar solo títulos nuevos en segundos (incremental)\\n' +
+        'npm run scrape -- --mode=full --incremental --publish=cf\\n' +
+        '# 3. Publicar un out/ ya generado directo a los 64 shards KV\\n' +
+        'npm run publish:cf';
     }
     el('curlSnippet').textContent =
       'JOB=$(curl -s -X POST ' + origin + '/api/scrape -H "Content-Type: application/json" -d \\'{"mode":"lite","pageLimit":1}\\' | jq -r .jobId)\\n' +
@@ -1416,15 +2726,10 @@ export const ADMIN_SCRIPT = `
   function setImportStatus(text, kind) {
     var box = el('importStatusLine');
     if (!box) return;
-    if (!text) {
-      box.hidden = true;
-      box.textContent = '';
-      box.className = 'notice';
-      return;
-    }
+    if (!text) { box.hidden = true; box.textContent = ''; box.className = 'notice'; return; }
     box.hidden = false;
     box.textContent = text;
-    box.className = 'notice' + (kind ? ' ' + kind : '');
+    box.className = 'notice' + (kind === 'ok' ? ' notice-ok' : kind === 'error' ? ' notice-error' : '');
   }
 
   function handleCatalogFileImport(file) {
@@ -1435,24 +2740,14 @@ export const ADMIN_SCRIPT = `
 
     file.text()
       .then(function(raw) {
-        var parsed;
-        try {
-          parsed = JSON.parse(raw);
-        } catch (err) {
-          throw new Error('JSON inválido: ' + err.message);
-        }
-
+        var parsed = JSON.parse(raw);
         var titles = [];
-        if (Array.isArray(parsed.titles)) {
-          titles = parsed.titles;
-        } else {
+        if (Array.isArray(parsed.titles)) titles = parsed.titles;
+        else {
           if (Array.isArray(parsed.movies)) titles = titles.concat(parsed.movies);
           if (Array.isArray(parsed.series)) titles = titles.concat(parsed.series);
         }
-        if (!titles.length) {
-          throw new Error('El archivo no contiene películas ni series (movies/series/titles).');
-        }
-
+        if (!titles.length) throw new Error('El archivo no contiene películas ni series.');
         var mode = (parsed.meta && parsed.meta.mode) || 'fast';
         var chunkSize = 250;
         var totalChunks = Math.ceil(titles.length / chunkSize);
@@ -1461,39 +2756,23 @@ export const ADMIN_SCRIPT = `
         function sendNext() {
           var start = idx * chunkSize;
           var batch = titles.slice(start, start + chunkSize);
-          var isFirst = idx === 0;
-          var isLast = idx === totalChunks - 1;
-          setImportStatus(
-            'Subiendo lote ' + (idx + 1) + '/' + totalChunks + ' (' + Math.min(start + batch.length, titles.length) + '/' + titles.length + ' títulos)…',
-            ''
-          );
-
+          setImportStatus('Subiendo lote ' + (idx + 1) + '/' + totalChunks + '…', '');
           return api('/api/import', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              mode: mode,
-              reset: isFirst,
-              finalize: isLast,
-              titles: batch
-            })
+            body: JSON.stringify({ mode: mode, reset: idx === 0, finalize: idx === totalChunks - 1, titles: batch })
           })
             .then(parseJsonResponse)
             .then(function(res) {
               idx++;
               if (idx < totalChunks) return sendNext();
               var c = res && res.meta && res.meta.counts;
-              setImportStatus(
-                'Catálogo importado correctamente: ' + titles.length + ' títulos publicados' +
-                (c ? ' (' + c.movies + ' películas, ' + c.series + ' series, ' + c.servers + ' servidores).' : '.'),
-                'ok'
-              );
+              setImportStatus('Catálogo importado: ' + titles.length + ' títulos' + (c ? ' (' + c.movies + ' películas, ' + c.series + ' series).' : '.'), 'ok');
               loadStatus();
+              loadGenres();
               hydrateDynamicEndpoints();
               if (state.view === 'explorer') loadExplorer();
             });
         }
-
         return sendNext();
       })
       .catch(function(err) {
@@ -1518,18 +2797,8 @@ export const ADMIN_SCRIPT = `
           if (!series && data.items[i].type === 'series') series = data.items[i];
         }
         var extras = [];
-        if (movie) {
-          extras.push({
-            path: '/api/title/movie/' + encodeURIComponent(movie.slug) + '/servers',
-            desc: 'Servidores reales descifrados de película (' + movie.title + ')'
-          });
-        }
-        if (series) {
-          extras.push({
-            path: '/api/episode/' + encodeURIComponent(series.slug) + '/1/1',
-            desc: 'Servidores reales de episodio S1E1 (' + series.title + ')'
-          });
-        }
+        if (movie) extras.push({ path: '/api/title/movie/' + encodeURIComponent(movie.slug) + '/servers', desc: 'Servidores reales (' + movie.title + ')' });
+        if (series) extras.push({ path: '/api/episode/' + encodeURIComponent(series.slug) + '/1/1', desc: 'Servidores episodio S1E1 (' + series.title + ')' });
         if (extras.length) renderEndpointList(extras);
       })
       .catch(function() {});
@@ -1550,9 +2819,7 @@ export const ADMIN_SCRIPT = `
         return r.text().then(function(txt) {
           var formatted = txt;
           try { formatted = JSON.stringify(JSON.parse(txt), null, 2); } catch (_) {}
-          if (formatted.length > 24000) {
-            formatted = formatted.slice(0, 24000) + '\\n… (truncado en visor; descarga el archivo para ver completo)';
-          }
+          if (formatted.length > 24000) formatted = formatted.slice(0, 24000) + '\\n… (truncado en visor)';
           state.lastApiJson = formatted;
           el('apiRespMeta').textContent =
             'HTTP ' + r.status + ' · ' + ms + ' ms' +
@@ -1570,55 +2837,38 @@ export const ADMIN_SCRIPT = `
   }
 
   el('endpointList').addEventListener('click', function(e) {
-    var btn = e.target;
-    if (!btn || btn.tagName !== 'BUTTON') return;
+    var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!btn) return;
     var path = btn.getAttribute('data-test-ep');
     if (path) runEndpointTest(path);
   });
 
-  el('copyApiRespBtn').addEventListener('click', function() {
-    if (state.lastApiJson) copyText(state.lastApiJson, this);
-  });
-
-  if (el('copyLocalCliBtn')) {
-    el('copyLocalCliBtn').addEventListener('click', function() {
-      copyText('npm run scrape -- --mode=fast --publish=cf', this);
-    });
-  }
+  el('copyApiRespBtn').addEventListener('click', function() { if (state.lastApiJson) copyText(state.lastApiJson, this); });
+  el('copyLocalCliBtn').addEventListener('click', function() { copyText('npm run scrape -- --mode=full --publish=cf', this); });
+  el('copyFetchBtn').addEventListener('click', function() { copyText(el('fetchSnippet').textContent, this); });
+  el('copyCurlBtn').addEventListener('click', function() { copyText(el('curlSnippet').textContent, this); });
 
   if (el('importFileBtn') && el('importFileInput')) {
-    el('importFileBtn').addEventListener('click', function() {
-      el('importFileInput').click();
-    });
+    el('importFileBtn').addEventListener('click', function() { el('importFileInput').click(); });
     el('importFileInput').addEventListener('change', function() {
-      if (this.files && this.files[0]) {
-        handleCatalogFileImport(this.files[0]);
-      }
+      if (this.files && this.files[0]) handleCatalogFileImport(this.files[0]);
     });
   }
-
-  if (el('copyFetchBtn')) {
-    el('copyFetchBtn').addEventListener('click', function() {
-      copyText(el('fetchSnippet').textContent, this);
-    });
-  }
-
-  el('copyCurlBtn').addEventListener('click', function() {
-    copyText(el('curlSnippet').textContent, this);
-  });
 
   el('refreshAllBtn').addEventListener('click', function() {
     loadStatus();
     loadJobsHistory();
+    loadGenres();
     hydrateDynamicEndpoints();
-    if (state.jobId) pollCurrentJob();
     if (state.view === 'explorer') loadExplorer();
+    showToast('Datos actualizados', '');
   });
 
-  /* ---- Inicialización ---- */
-  renderEndpointList();
+  /* ---- Arranque inicial ---- */
+  renderEndpointList([]);
   loadStatus();
   loadJobsHistory();
+  loadGenres();
   hydrateDynamicEndpoints();
 })();
 `;

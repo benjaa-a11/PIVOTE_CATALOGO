@@ -15,7 +15,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runLocalScrape } from '../src/node/local-scraper.ts';
-import { publishToCloudflareKv, publishToRemoteUrl } from './publish-cf.mjs';
+import { publishToRemoteUrl } from './publish-cf.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -56,6 +56,7 @@ Opciones:
   --pages=N               Límite de páginas por sección (default: 0 = catálogo completo)
   --concurrency=N         Conexiones simultáneas adaptativas (default: 20, máx: 40)
   --incremental           Omite títulos ya guardados en out/catalog.json
+  --retry-empty           En modo incremental, reintenta títulos/episodios que quedaron sin servidores (404 previo)
   --resume                Reanuda desde el último checkpoint si se interrumpió
   --out=DIR               Carpeta de salida (default: out)
   --publish=cf|URL        Publica al terminar directo a Cloudflare KV ("cf") o vía /api/import ("https://...")
@@ -67,6 +68,7 @@ const mode = argv.mode === 'lite' || argv.mode === 'full' ? argv.mode : 'fast';
 const pages = argv.pages ? Number(argv.pages) : 0;
 const concurrency = argv.concurrency ? Number(argv.concurrency) : (mode === 'fast' ? 24 : 18);
 const incremental = argv.incremental === 'true' || argv.incremental === '1';
+const retryEmpty = argv['retry-empty'] === 'true' || argv['retry-empty'] === '1';
 const resume = argv.resume === 'true' || argv.resume === '1';
 const outDir = argv.out ? path.resolve(argv.out) : path.join(ROOT, 'out');
 const publishTarget = argv.publish || '';
@@ -74,7 +76,7 @@ const publishTarget = argv.publish || '';
 console.log(
   `[pivote] Iniciando extracción local (0 cuota Cloudflare) · modo=${mode} · concurrencia=${concurrency}` +
   `${pages > 0 ? ` · límite=${pages} págs/sección` : ' · catálogo completo'}` +
-  `${incremental ? ' · incremental' : ''}${resume ? ' · resume' : ''}`,
+  `${incremental ? ' · incremental' : ''}${retryEmpty ? ' · retry-empty' : ''}${resume ? ' · resume' : ''}`,
 );
 
 let lastPhase = '';
@@ -83,6 +85,7 @@ const result = await runLocalScrape({
   pages,
   concurrency,
   incremental,
+  retryEmpty,
   resume,
   outDir,
   onProgress(ev) {
@@ -99,21 +102,25 @@ const result = await runLocalScrape({
       const unit = ev.phase === 'discover' ? 'págs/s' : ev.phase === 'enrichEpisodes' ? 'eps/s' : 'títulos/s';
       const rateStr = ev.ratePerSec > 0 ? ` · ${ev.ratePerSec.toFixed(1)} ${unit}` : '';
       const skipStr = ev.skipped > 0 ? ` · ${ev.skipped} reutilizados` : '';
+      const nfStr = ev.notFoundWrappers ? ` · ${ev.notFoundWrappers} sin disp.` : '';
       console.log(
-        `[${ev.phase}] ${ev.done}/${ev.total} (${pct}%)${rateStr}${eta}${skipStr} · ${ev.activeConcurrency} conn · ${ev.errors} err`,
+        `[${ev.phase}] ${ev.done}/${ev.total} (${pct}%)${rateStr}${eta}${skipStr}${nfStr} · ${ev.activeConcurrency} conn · ${ev.errors} err`,
       );
     }
   },
 });
 
 const sec = (result.stats.durationMs / 1000).toFixed(1);
+const nfSummary = result.stats.notFoundWrappers > 0
+  ? `, ${result.stats.notFoundWrappers} sin servidores en origen (404)`
+  : '';
 console.log(
   `\n[pivote] COMPLETADO en ${sec}s -> ` +
   `${result.catalog.meta.counts.movies} películas, ` +
   `${result.catalog.meta.counts.series} series, ` +
   `${result.catalog.meta.counts.episodes} episodios, ` +
-  `${result.catalog.meta.counts.servers} servidores reales, ` +
-  `${result.stats.errors} errores.`,
+  `${result.catalog.meta.counts.servers} servidores reales` +
+  `${nfSummary}, ${result.stats.errors} errores.`,
 );
 console.log(`[pivote] Artefactos guardados en: ${result.outDir}`);
 

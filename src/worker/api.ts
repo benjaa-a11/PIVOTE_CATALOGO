@@ -13,6 +13,14 @@ import { ensureSchema } from './schema.ts';
 import {
   advanceJobDetailed, cancelJob, getJobStatus, importCatalogBatch, listJobs, resumeJob, startJob,
 } from './engine.ts';
+import {
+  bulkDeleteTitles,
+  CrudError,
+  deleteTitle,
+  previewTitleFromSourceUrl,
+  resolveSingleEmbedUrl,
+  upsertTitle,
+} from './catalog-crud.ts';
 
 const JSON_HEADERS: Record<string, string> = {
   'Content-Type': 'application/json; charset=utf-8',
@@ -221,6 +229,7 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
   }
 
   const q = normalize(url.searchParams.get('q')?.trim() ?? '');
+  const genreFilter = normalize(url.searchParams.get('genre')?.trim() ?? '');
   const yearNum = rawYear ? Number(rawYear) : null;
 
   let filtered = entries;
@@ -229,6 +238,10 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
   }
   if (yearNum !== null) {
     filtered = filtered.filter((e) => e.item.year === yearNum);
+  }
+  if (genreFilter) {
+    filtered = filtered.filter((e) =>
+      Array.isArray(e.item.genres) && e.item.genres.some((g) => normalize(g) === genreFilter));
   }
 
   let items: TitleStub[];
@@ -531,6 +544,162 @@ async function handleImport(request: Request, env: Env): Promise<Response> {
     finalized: res.finalized,
     meta: res.meta,
   }, request, env, 200, noStore);
+}
+
+async function parseJsonObject(request: Request): Promise<Record<string, unknown>> {
+  const raw = (await request.text()).trim();
+  if (!raw) throw new CrudError('Cuerpo JSON vacío.', 400);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new CrudError('Cuerpo JSON inválido.', 400);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CrudError('El cuerpo debe ser un objeto JSON.', 400);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function handleCreateTitle(request: Request, env: Env): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store' };
+  if (request.method !== 'POST') {
+    return methodNotAllowed('POST, OPTIONS', request, env);
+  }
+  const body = await parseJsonObject(request);
+  const allowOverwrite = body.allowOverwrite === true;
+  const result = await upsertTitle(env, body, { mode: 'create', allowOverwrite });
+  indexCache = null;
+  return json({
+    ok: true,
+    created: result.created,
+    title: result.title,
+    meta: result.meta,
+  }, request, env, result.created ? 201 : 200, noStore);
+}
+
+async function handleUpdateTitle(
+  request: Request,
+  env: Env,
+  type: 'movie' | 'series',
+  slug: string,
+): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store' };
+  const body = await parseJsonObject(request);
+  const result = await upsertTitle(env, body, {
+    mode: 'update',
+    targetType: type,
+    targetSlug: slug,
+  });
+  indexCache = null;
+  return json({
+    ok: true,
+    updated: true,
+    previousSlug: result.previousSlug ?? null,
+    title: result.title,
+    meta: result.meta,
+  }, request, env, 200, noStore);
+}
+
+async function handleDeleteTitle(
+  request: Request,
+  env: Env,
+  type: 'movie' | 'series',
+  slug: string,
+): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store' };
+  const result = await deleteTitle(env, type, slug);
+  indexCache = null;
+  if (!result.deleted) {
+    return error(`No se encontró ${type}/${slug}.`, request, env, 404, noStore);
+  }
+  return json({
+    ok: true,
+    deleted: true,
+    type: result.type,
+    slug: result.slug,
+    meta: result.meta,
+  }, request, env, 200, noStore);
+}
+
+async function handleBulkDelete(request: Request, env: Env): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store' };
+  if (request.method !== 'POST') {
+    return methodNotAllowed('POST, OPTIONS', request, env);
+  }
+  const body = await parseJsonObject(request);
+  if (!Array.isArray(body.items)) {
+    throw new CrudError('Envía { items: [{ type, slug }, ...] }.', 400);
+  }
+  const targets = body.items
+    .filter((item): item is { type: 'movie' | 'series'; slug: string } =>
+      Boolean(item && typeof item === 'object'
+        && ((item as Record<string, unknown>).type === 'movie' || (item as Record<string, unknown>).type === 'series')
+        && typeof (item as Record<string, unknown>).slug === 'string'));
+  const result = await bulkDeleteTitles(env, targets);
+  indexCache = null;
+  return json({
+    ok: true,
+    deletedCount: result.deletedCount,
+    missingCount: result.missingCount,
+    meta: result.meta,
+  }, request, env, 200, noStore);
+}
+
+async function handleResolveEmbedTool(request: Request, env: Env): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store' };
+  if (request.method !== 'POST') {
+    return methodNotAllowed('POST, OPTIONS', request, env);
+  }
+  const body = await parseJsonObject(request);
+  if (typeof body.url !== 'string' || !body.url.trim()) {
+    throw new CrudError('Envía { url: "https://embed69.org/f/..." }.', 400);
+  }
+  const resolved = await resolveSingleEmbedUrl(body.url);
+  return json({
+    ok: true,
+    count: resolved.servers.length,
+    imdbId: resolved.imdbId,
+    notFound: resolved.notFound,
+    servers: resolved.servers,
+  }, request, env, 200, noStore);
+}
+
+async function handleImportUrlTool(request: Request, env: Env): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store' };
+  if (request.method !== 'POST') {
+    return methodNotAllowed('POST, OPTIONS', request, env);
+  }
+  const body = await parseJsonObject(request);
+  if (typeof body.url !== 'string' || !body.url.trim()) {
+    throw new CrudError('Envía { url: "https://pelisplushd.bz/pelicula/..." }.', 400);
+  }
+  const title = await previewTitleFromSourceUrl(body.url);
+  return json({
+    ok: true,
+    title,
+  }, request, env, 200, noStore);
+}
+
+async function handleGenres(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+  }
+  const entries = await getIndex(env);
+  const counts = new Map<string, number>();
+  for (const entry of entries ?? []) {
+    for (const g of entry.item.genres ?? []) {
+      const clean = g.trim();
+      if (!clean) continue;
+      counts.set(clean, (counts.get(clean) ?? 0) + 1);
+    }
+  }
+  const genres = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'))
+    .map(([name, count]) => ({ name, count }));
+  return json({ ok: true, total: genres.length, genres }, request, env, 200, {
+    'Cache-Control': 'public, max-age=120, stale-while-revalidate=600',
+  });
 }
 
 async function loadTitleRecord(
@@ -974,17 +1143,19 @@ async function routeRequest(
     return json({
       ok: true,
       service: 'Pivote · Pelisplushd Catalog API',
-      version: '1.4.0',
-      mode: 'on-demand-parallel',
+      version: '2.0.0',
+      mode: 'cms-studio-and-scraper',
       cors: '*',
       openAccess: true,
-      storage: 'D1 + KV (free plan)',
+      storage: 'D1 + KV 64-shard (free plan)',
       endpoints: [
-        'GET /api/meta', 'GET /api/status', 'GET /api/search?q=', 'GET /api/index',
-        'GET /api/catalog', 'GET /api/catalog/movies', 'GET /api/catalog/series',
-        'GET /api/title/:type/:slug', 'GET /api/title/:type/:slug/servers',
-        'GET /api/episode/:slug/:season/:episode', 'GET /api/file/:name',
-        'GET /admin', 'POST /api/import',
+        'GET /api/meta', 'GET /api/status', 'GET /api/search?q=&genre=&type=&year=&sort=', 'GET /api/genres',
+        'GET /api/index', 'GET /api/catalog', 'GET /api/catalog/movies', 'GET /api/catalog/series',
+        'GET /api/title/:type/:slug', 'PUT /api/title/:type/:slug', 'DELETE /api/title/:type/:slug',
+        'POST /api/titles', 'POST /api/titles/bulk-delete',
+        'POST /api/tools/resolve-embed', 'POST /api/tools/import-url',
+        'GET /api/title/:type/:slug/servers', 'GET /api/episode/:slug/:season/:episode',
+        'GET /api/file/:name', 'GET /admin', 'POST /api/import',
         'POST /api/scrape', 'POST /api/scrape/:id/step', 'GET /api/scrape/:id',
         'POST /api/scrape/:id/cancel', 'POST /api/scrape/:id/resume',
       ],
@@ -1022,6 +1193,7 @@ async function routeRequest(
   }
 
   if (path === '/api/search') return handleSearch(request, env, url);
+  if (path === '/api/genres') return handleGenres(request, env);
 
   if (path === '/api/index') {
     return serveCachedJson(env, request, KV_KEYS.index, 'Índice');
@@ -1072,12 +1244,28 @@ async function routeRequest(
     return serveEpisode(env, request, url, slug, season, episodeNumber);
   }
 
+  if (path === '/api/titles') {
+    return handleCreateTitle(request, env);
+  }
+  if (path === '/api/titles/bulk-delete') {
+    return handleBulkDelete(request, env);
+  }
+  if (path === '/api/tools/resolve-embed') {
+    return handleResolveEmbedTool(request, env);
+  }
+  if (path === '/api/tools/import-url') {
+    return handleImportUrlTool(request, env);
+  }
+
   const titleMatch = /^\/api\/title\/(movie|series)\/([^/]+)$/.exec(path);
   if (titleMatch) {
-    if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
     let slug = titleMatch[2]!;
     try { slug = decodeURIComponent(slug); } catch { /* se usa tal cual */ }
-    return serveTitle(env, request, titleMatch[1] as 'movie' | 'series', slug);
+    const titleType = titleMatch[1] as 'movie' | 'series';
+    if (isRead) return serveTitle(env, request, titleType, slug);
+    if (method === 'PUT') return handleUpdateTitle(request, env, titleType, slug);
+    if (method === 'DELETE') return handleDeleteTitle(request, env, titleType, slug);
+    return methodNotAllowed('GET, HEAD, PUT, DELETE, OPTIONS', request, env);
   }
 
   if (path === '/api/import') {
@@ -1104,6 +1292,9 @@ export async function handleRequest(
   try {
     return await routeRequest(request, env, ctx);
   } catch (err) {
+    if (err instanceof CrudError) {
+      return error(err.message, request, env, err.status, { 'Cache-Control': 'no-store' });
+    }
     console.error('[api] unhandled error:', err);
     return error('Error interno del servidor.', request, env, 500);
   }
