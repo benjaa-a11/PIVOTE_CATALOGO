@@ -1,6 +1,8 @@
 /** Configuración central del extractor. Values conservadores y auditables. */
 
 export const SOURCE_ORIGIN = 'https://pelisplushd.bz';
+export const VIX_ORIGIN = 'https://vix.com';
+export const VIX_DEFAULT_LOCALE = 'es-es';
 
 export const LIST_ENDPOINTS = {
   movie: `${SOURCE_ORIGIN}/peliculas`,

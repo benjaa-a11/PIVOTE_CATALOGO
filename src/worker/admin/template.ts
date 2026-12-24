@@ -72,6 +72,7 @@ export const ADMIN_BODY = `
           <div class="row">
             <button type="button" class="btn btn-primary btn-sm" id="overviewNewMovieBtn">+ Nueva película</button>
             <button type="button" class="btn btn-sm" id="overviewNewSeriesBtn">+ Nueva serie</button>
+            <button type="button" class="btn btn-sm" id="overviewImportVixBtn">Importar desde ViX</button>
             <button type="button" class="btn btn-sm" id="overviewOpenExplorerBtn">Abrir catálogo</button>
           </div>
         </div>
@@ -291,6 +292,7 @@ export const ADMIN_BODY = `
           </div>
           <div class="row">
             <span class="meta-line" id="explorerCountLine" style="margin-right:4px">0 resultados</span>
+            <button type="button" class="btn btn-sm" id="explorerImportVixBtn">Importar ViX</button>
             <button type="button" class="btn btn-primary btn-sm" id="explorerNewMovieBtn">+ Película</button>
             <button type="button" class="btn btn-sm" id="explorerNewSeriesBtn">+ Serie</button>
           </div>
@@ -298,9 +300,9 @@ export const ADMIN_BODY = `
 
         <div class="panel">
           <div class="row-end" style="margin-bottom:16px">
-            <div class="field-group" style="flex:1 1 220px">
+            <div class="field-group" style="flex:1 1 170px">
               <label class="field-label" for="searchInput">Buscar título o slug</label>
-              <input class="input" id="searchInput" type="search" placeholder="Ej. Inception, Dexter, accion…">
+              <input class="input" id="searchInput" type="search" placeholder="Ej. Inception, Rosa, accion…">
             </div>
 
             <div class="field-group">
@@ -312,19 +314,29 @@ export const ADMIN_BODY = `
               </div>
             </div>
 
-            <div class="field-group" style="width:165px">
-              <label class="field-label" for="genreFilter">Género</label>
-              <select class="select" id="genreFilter">
-                <option value="">Todos los géneros</option>
+            <div class="field-group" style="width:124px">
+              <label class="field-label" for="sourceFilter">Fuente</label>
+              <select class="select" id="sourceFilter">
+                <option value="">Todas</option>
+                <option value="pelisplushd">Pelisplushd</option>
+                <option value="vix">ViX</option>
+                <option value="manual">Manual</option>
               </select>
             </div>
 
-            <div class="field-group" style="width:94px">
+            <div class="field-group" style="width:146px">
+              <label class="field-label" for="genreFilter">Género</label>
+              <select class="select" id="genreFilter">
+                <option value="">Todos</option>
+              </select>
+            </div>
+
+            <div class="field-group" style="width:78px">
               <label class="field-label" for="yearFilter">Año</label>
               <input class="input mono" id="yearFilter" type="text" inputmode="numeric" maxlength="4" placeholder="2026">
             </div>
 
-            <div class="field-group" style="width:155px">
+            <div class="field-group" style="width:134px">
               <label class="field-label" for="sortSelect">Orden</label>
               <select class="select" id="sortSelect">
                 <option value="">Título (A–Z)</option>
@@ -650,10 +662,11 @@ export const ADMIN_BODY = `
 
             <div class="panel panel-compact">
               <p class="tool-box-title" style="margin-bottom:4px">Auto-completar desde URL</p>
-              <p class="tool-box-desc" style="margin-bottom:10px">Pega una URL de Pelisplushd para traer portada, sinopsis, temporadas y servidores reales al formulario.</p>
+              <p class="tool-box-desc" style="margin-bottom:10px">Pega una URL de <strong>ViX</strong> o <strong>Pelisplushd</strong> para traer portada, sinopsis, temporadas, episodios y servidores reales.</p>
               <div class="field-group" style="gap:8px">
-                <input class="input input-sm" id="edImportUrlInput" type="url" placeholder="https://pelisplushd.bz/pelicula/…">
-                <button type="button" class="btn btn-sm" id="edImportUrlBtn" style="width:100%">Importar metadatos</button>
+                <input class="input input-sm" id="edImportUrlInput" type="url" placeholder="https://vix.com/es-es/detail/series-502">
+                <button type="button" class="btn btn-primary btn-sm" id="edImportUrlBtn" style="width:100%">Importar metadatos</button>
+                <button type="button" class="btn btn-sm" id="edOpenVixModalBtn" style="width:100%">Explorar catálogo ViX</button>
               </div>
             </div>
 
@@ -802,6 +815,62 @@ export const ADMIN_BODY = `
       </div>
     </div>
     <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
+<!-- MODAL EXPLORADOR E IMPORTADOR VIX -->
+<div class="modal-backdrop" id="vixModal" hidden role="dialog" aria-modal="true" aria-labelledby="vixModalTitle">
+  <div class="modal-dialog vix-dialog">
+    <div class="modal-head">
+      <div style="min-width:0;flex:1 1 220px">
+        <h2 class="panel-title" id="vixModalTitle">Explorador e Importador ViX</h2>
+        <div class="meta-line">
+          <span>vix.com</span>
+          <span aria-hidden="true">·</span>
+          <span>Películas, series, novelas, temporadas y episodios</span>
+        </div>
+      </div>
+      <button type="button" class="btn btn-sm" id="closeVixModalBtn" aria-label="Cerrar importador ViX">Cerrar</button>
+    </div>
+    <div class="modal-body">
+      <div class="tool-box">
+        <div>
+          <p class="tool-box-title">Importación directa por URL de ViX</p>
+          <p class="tool-box-desc">Pega cualquier ficha o episodio de <code class="inline-code">vix.com/es-es/detail/…</code> o <code class="inline-code">vix.com/es-es/video/…</code> para extraer todos sus datos al instante.</p>
+        </div>
+        <div class="row">
+          <input class="input input-sm" id="vixDirectUrlInput" type="url" style="flex:1 1 280px" placeholder="https://vix.com/es-es/detail/series-502">
+          <button type="button" class="btn btn-sm" id="vixDirectEditBtn">Abrir en editor</button>
+          <button type="button" class="btn btn-primary btn-sm" id="vixDirectSaveBtn">Importar al catálogo</button>
+        </div>
+      </div>
+
+      <div class="vix-controls">
+        <div class="row" style="flex:1 1 260px">
+          <input class="input input-sm" id="vixSearchInput" type="search" style="flex:1 1 200px" placeholder="Buscar película, serie o novela en ViX…">
+          <button type="button" class="btn btn-primary btn-sm" id="vixSearchBtn">Buscar</button>
+        </div>
+        <div class="segmented" role="group" aria-label="Filtrar tipo en ViX">
+          <button type="button" class="seg-btn" data-vix-type="" aria-pressed="true">Todos</button>
+          <button type="button" class="seg-btn" data-vix-type="movie" aria-pressed="false">Películas</button>
+          <button type="button" class="seg-btn" data-vix-type="series" aria-pressed="false">Series</button>
+        </div>
+      </div>
+
+      <div class="row-between">
+        <div class="vix-hub-bar" role="group" aria-label="Secciones de ViX">
+          <button type="button" class="genre-pick-btn is-active" data-vix-hub="/ondemand">Destacados</button>
+          <button type="button" class="genre-pick-btn" data-vix-hub="/ondemand/peliculas">Películas</button>
+          <button type="button" class="genre-pick-btn" data-vix-hub="/ondemand/series">Series</button>
+          <button type="button" class="genre-pick-btn" data-vix-hub="/ondemand/novelas">Novelas</button>
+          <button type="button" class="genre-pick-btn" data-vix-hub="/ondemand/comedia">Comedia</button>
+        </div>
+        <span class="meta-line tabular" id="vixResultsMeta">Listo para explorar ViX</span>
+      </div>
+
+      <p id="vixNotice" class="notice" role="alert" hidden></p>
+      <div class="vix-results-grid" id="vixResultsGrid"></div>
+    </div>
   </div>
 </div>
 

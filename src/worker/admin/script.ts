@@ -33,7 +33,10 @@ export const ADMIN_SCRIPT = `
     { path: '/api/status', desc: 'Estado del worker, último run y meta' },
     { path: '/api/meta', desc: 'Conteos y cobertura del catálogo' },
     { path: '/api/genres', desc: 'Lista de géneros disponibles con conteos' },
-    { path: '/api/search?q=&limit=10', desc: 'Búsqueda paginada por título, género, año o tipo' },
+    { path: '/api/search?q=&limit=10', desc: 'Búsqueda paginada por título, género, fuente, año o tipo' },
+    { path: '/api/search?source=vix&limit=10', desc: 'Filtrar títulos importados desde ViX' },
+    { path: '/api/tools/vix/search?q=rosa&limit=10', desc: 'Búsqueda en vivo en el catálogo de ViX' },
+    { path: '/api/tools/vix/browse?hub=/ondemand/peliculas&limit=12', desc: 'Explorar secciones públicas de ViX' },
     { path: '/api/index', desc: 'Índice ligero completo' },
     { path: '/api/catalog', desc: 'Catálogo completo (películas y series)' },
     { path: '/api/catalog/movies', desc: 'Películas con servidores reales resueltos' },
@@ -64,6 +67,7 @@ export const ADMIN_SCRIPT = `
     explorer: {
       q: '',
       type: '',
+      source: '',
       genre: '',
       year: '',
       sort: '',
@@ -74,6 +78,16 @@ export const ADMIN_SCRIPT = `
       items: [],
       selected: {}
     },
+    vix: {
+      mode: 'browse',
+      hub: '/ondemand',
+      q: '',
+      type: '',
+      loading: false,
+      loadedOnce: false,
+      items: [],
+      imported: {}
+    },
     editor: {
       mode: 'create',
       targetType: null,
@@ -81,6 +95,7 @@ export const ADMIN_SCRIPT = `
       tab: 'general',
       slugAuto: true,
       openEpisodeKey: '',
+      openSeasons: { 0: true },
       saving: false,
       draft: null
     },
@@ -159,6 +174,22 @@ export const ADMIN_SCRIPT = `
     } catch (_) {
       return 'Servidor';
     }
+  }
+
+  function sourceLabel(src) {
+    if (src === 'vix') return 'ViX';
+    if (src === 'manual') return 'Manual';
+    if (src === 'pelisplushd') return 'Pelisplushd';
+    return '';
+  }
+
+  function formatSeasonHeading(s) {
+    var base = 'Temporada ' + s.number;
+    if (!s.title) return base;
+    var clean = String(s.title).trim();
+    if (!clean || clean.toLowerCase() === base.toLowerCase()) return base;
+    if (/^temporada\\s+/i.test(clean)) return clean;
+    return base + ' · ' + clean;
   }
 
   function showToast(text, kind) {
@@ -352,9 +383,12 @@ export const ADMIN_SCRIPT = `
   el('newTitleTopBtn').addEventListener('click', function() { openEditorCreate('movie'); });
   el('overviewNewMovieBtn').addEventListener('click', function() { openEditorCreate('movie'); });
   el('overviewNewSeriesBtn').addEventListener('click', function() { openEditorCreate('series'); });
+  el('overviewImportVixBtn').addEventListener('click', function() { openVixModal(); });
   el('overviewOpenExplorerBtn').addEventListener('click', function() { setView('explorer'); });
+  el('explorerImportVixBtn').addEventListener('click', function() { openVixModal(); });
   el('explorerNewMovieBtn').addEventListener('click', function() { openEditorCreate('movie'); });
   el('explorerNewSeriesBtn').addEventListener('click', function() { openEditorCreate('series'); });
+  el('edOpenVixModalBtn').addEventListener('click', function() { openVixModal(); });
   el('emptyCreateBtn').addEventListener('click', function() { openEditorCreate(state.explorer.type === 'series' ? 'series' : 'movie'); });
 
   /* ---- Estado global /status y /genres ---- */
@@ -977,6 +1011,7 @@ export const ADMIN_SCRIPT = `
     var params = new URLSearchParams();
     if (ex.q) params.set('q', ex.q);
     if (ex.type) params.set('type', ex.type);
+    if (ex.source) params.set('source', ex.source);
     if (ex.genre) params.set('genre', ex.genre);
     if (ex.year && /^\\d{4}$/.test(ex.year)) params.set('year', ex.year);
     if (ex.sort) params.set('sort', ex.sort);
@@ -1034,6 +1069,8 @@ export const ADMIN_SCRIPT = `
         if (item.year) metaBits.push(String(item.year));
         if (item.rating != null) metaBits.push(Number(item.rating).toFixed(1) + '/10');
         if (item.type === 'series' && item.episodesCount) metaBits.push(item.episodesCount + ' eps');
+        if (item.source === 'vix') metaBits.push('ViX');
+        else if (item.source === 'manual') metaBits.push('Manual');
 
         return '<article class="media-card' + (isSel ? ' is-selected' : '') + '">' +
           '<div class="media-card-poster-wrap">' +
@@ -1058,6 +1095,7 @@ export const ADMIN_SCRIPT = `
         var key = item.type + ':' + item.slug;
         var isSel = Boolean(state.explorer.selected[key]);
         var typeLabel = item.type === 'series' ? 'Serie' : 'Película';
+        var srcName = sourceLabel(item.source);
         var initial = (item.title || '?').slice(0, 2).toUpperCase();
         var posterHtml = item.poster
           ? '<img class="poster-thumb" src="' + esc(item.poster) + '" alt="Portada de ' + esc(item.title) + '" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'flex\\'">' +
@@ -1067,13 +1105,14 @@ export const ADMIN_SCRIPT = `
         var ratingText = item.rating != null ? Number(item.rating).toFixed(1) : '—';
         var genresText = Array.isArray(item.genres) && item.genres.length ? item.genres.slice(0, 3).join(' · ') : '—';
         var seriesMeta = item.type === 'series' && item.episodesCount ? (' · ' + item.episodesCount + ' eps') : '';
+        var typeWithSrc = srcName ? (typeLabel + ' · ' + srcName) : typeLabel;
 
         return '<tr>' +
           '<td class="col-check"><input type="checkbox" class="row-check" data-select-key="' + esc(key) + '" data-item-type="' + esc(item.type) + '" data-item-slug="' + esc(item.slug) + '" data-item-title="' + esc(item.title) + '"' + (isSel ? ' checked' : '') + ' aria-label="Seleccionar ' + esc(item.title) + '"></td>' +
           '<td><div class="title-cell">' + posterHtml +
             '<div style="min-width:0"><span class="title-name">' + esc(item.title) + '</span>' +
             '<span class="title-slug">' + esc(item.slug) + esc(seriesMeta) + '</span></div></div></td>' +
-          '<td>' + esc(typeLabel) + '</td>' +
+          '<td style="white-space:nowrap">' + esc(typeWithSrc) + '</td>' +
           '<td class="hide-mobile" style="color:var(--ink-secondary);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(genresText) + '</td>' +
           '<td class="col-num">' + (item.year ? esc(item.year) : '—') + '</td>' +
           '<td class="col-num">' + esc(ratingText) + '</td>' +
@@ -1248,6 +1287,12 @@ export const ADMIN_SCRIPT = `
     });
   }
 
+  el('sourceFilter').addEventListener('change', function() {
+    state.explorer.source = this.value;
+    state.explorer.offset = 0;
+    loadExplorer();
+  });
+
   el('genreFilter').addEventListener('change', function() {
     state.explorer.genre = this.value;
     state.explorer.offset = 0;
@@ -1283,11 +1328,13 @@ export const ADMIN_SCRIPT = `
   el('clearFiltersBtn').addEventListener('click', function() {
     state.explorer.q = '';
     state.explorer.type = '';
+    state.explorer.source = '';
     state.explorer.genre = '';
     state.explorer.year = '';
     state.explorer.sort = '';
     state.explorer.offset = 0;
     el('searchInput').value = '';
+    el('sourceFilter').value = '';
     el('genreFilter').value = '';
     el('yearFilter').value = '';
     el('sortSelect').value = '';
@@ -1311,6 +1358,9 @@ export const ADMIN_SCRIPT = `
   function emptyDraft(type) {
     return {
       type: type === 'series' ? 'series' : 'movie',
+      source: 'manual',
+      externalId: '',
+      accessTier: '',
       title: '',
       originalTitle: '',
       slug: '',
@@ -1328,7 +1378,7 @@ export const ADMIN_SCRIPT = `
       hero: '',
       url: '',
       servers: [],
-      seasons: type === 'series' ? [{ number: 1, episodes: [] }] : []
+      seasons: type === 'series' ? [{ number: 1, title: '', episodes: [] }] : []
     };
   }
 
@@ -1343,6 +1393,7 @@ export const ADMIN_SCRIPT = `
     var seasons = Array.isArray(t.seasons) ? t.seasons.map(function(s) {
       return {
         number: Number(s.number) || 1,
+        title: s.title || '',
         episodes: Array.isArray(s.episodes) ? s.episodes.map(function(ep) {
           return {
             season: Number(ep.season || s.number) || 1,
@@ -1353,6 +1404,7 @@ export const ADMIN_SCRIPT = `
             duration: ep.duration != null ? String(ep.duration) : '',
             premiere: Boolean(ep.premiere),
             imdbId: ep.imdbId || '',
+            externalId: ep.externalId || '',
             servers: Array.isArray(ep.servers) ? ep.servers.map(function(sv) {
               return {
                 name: sv.name || 'Servidor',
@@ -1368,6 +1420,9 @@ export const ADMIN_SCRIPT = `
 
     return {
       type: t.type === 'series' ? 'series' : 'movie',
+      source: t.source || '',
+      externalId: t.externalId || '',
+      accessTier: t.accessTier || '',
       title: t.title || '',
       originalTitle: t.originalTitle || '',
       slug: t.slug || '',
@@ -1399,6 +1454,9 @@ export const ADMIN_SCRIPT = `
   function draftToApiPayload(d) {
     var payload = {
       type: d.type,
+      source: d.source || undefined,
+      externalId: d.externalId || undefined,
+      accessTier: d.accessTier || undefined,
       title: d.title.trim(),
       originalTitle: d.originalTitle.trim() || null,
       slug: d.slug.trim() || slugify(d.title),
@@ -1436,10 +1494,10 @@ export const ADMIN_SCRIPT = `
     } else {
       payload.servers = [];
       payload.seasons = (d.seasons || []).map(function(s) {
-        return {
+        var seasonObj = {
           number: Number(s.number) || 1,
           episodes: (s.episodes || []).map(function(ep) {
-            return {
+            var epObj = {
               season: Number(s.number) || 1,
               number: Number(ep.number) || 1,
               title: (ep.title || '').trim() || ('Episodio ' + ep.number),
@@ -1460,8 +1518,12 @@ export const ADMIN_SCRIPT = `
                   };
                 })
             };
+            if (ep.externalId) epObj.externalId = ep.externalId;
+            return epObj;
           })
         };
+        if (s.title && String(s.title).trim()) seasonObj.title = String(s.title).trim();
+        return seasonObj;
       });
     }
     return payload;
@@ -1474,6 +1536,7 @@ export const ADMIN_SCRIPT = `
     state.editor.tab = 'general';
     state.editor.slugAuto = true;
     state.editor.openEpisodeKey = '';
+    state.editor.openSeasons = { 0: true };
     state.editor.draft = emptyDraft(defaultType || 'movie');
     showEditorNotice('', '');
     setView('editor');
@@ -1495,6 +1558,7 @@ export const ADMIN_SCRIPT = `
         state.editor.targetSlug = title.slug;
         state.editor.slugAuto = false;
         state.editor.openEpisodeKey = '';
+        state.editor.openSeasons = { 0: true };
         state.editor.draft = titleToDraft(title);
         hydrateEditorFields();
         setEditorTab('general');
@@ -1612,6 +1676,10 @@ export const ADMIN_SCRIPT = `
 
     el('edPreviewTitle').textContent = titleText;
     var metaParts = [typeLabel, d.year ? d.year : 'Sin año'];
+    var srcLbl = sourceLabel(d.source);
+    if (srcLbl) metaParts.push(srcLbl);
+    if (d.accessTier === 'free') metaParts.push('Gratis');
+    else if (d.accessTier === 'premium') metaParts.push('Premium');
     if (d.slug) metaParts.push('/' + d.slug);
     el('edPreviewMeta').textContent = metaParts.join(' · ');
     el('edPreviewGenres').textContent = d.genres.trim() || 'Sin géneros asignados';
@@ -1901,68 +1969,74 @@ export const ADMIN_SCRIPT = `
     }
 
     box.innerHTML = d.seasons.map(function(season, sIdx) {
-      var epsHtml = season.episodes.length
-        ? season.episodes.map(function(ep, eIdx) {
-            var epKey = sIdx + ':' + eIdx;
-            var isOpen = state.editor.openEpisodeKey === epKey;
-            var srvCount = (ep.servers || []).filter(function(sv) { return sv && sv.url && sv.url.trim(); }).length;
-            var bodyHtml = '';
-            if (isOpen) {
-              bodyHtml = '<div class="ep-editor-body">' +
-                '<div class="form-grid-3">' +
-                  '<div class="field-group"><label class="field-label">Episodio #</label><input class="input input-sm mono" type="number" min="1" data-ep-field="number" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.number) + '"></div>' +
-                  '<div class="field-group"><label class="field-label">Título del episodio</label><input class="input input-sm" type="text" data-ep-field="title" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.title) + '"></div>' +
-                  '<div class="field-group"><label class="field-label">Duración (min)</label><input class="input input-sm mono" type="number" min="1" data-ep-field="duration" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.duration || '') + '" placeholder="45"></div>' +
-                '</div>' +
-                '<div class="form-grid-2">' +
-                  '<div class="field-group"><label class="field-label">Imagen del episodio (URL)</label><input class="input input-sm" type="url" data-ep-field="image" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.image || '') + '" placeholder="Opcional"></div>' +
-                  '<div class="field-group" style="justify-content:flex-end"><label class="check-inline" style="min-height:34px"><input type="checkbox" data-ep-field="premiere" data-s="' + sIdx + '" data-e="' + eIdx + '"' + (ep.premiere ? ' checked' : '') + '><span>Marcar como estreno</span></label></div>' +
-                '</div>' +
-                '<div class="field-group"><label class="field-label">Descripción</label><textarea class="textarea" rows="2" style="min-height:60px" data-ep-field="description" data-s="' + sIdx + '" data-e="' + eIdx + '">' + esc(ep.description || '') + '</textarea></div>' +
-                '<div class="tool-box">' +
-                  '<p class="tool-box-title">Descifrar embed69 para S' + esc(season.number) + 'E' + esc(ep.number) + '</p>' +
-                  '<div class="row">' +
-                    '<input class="input input-sm" type="url" style="flex:1 1 200px" data-ep-embed-input="' + epKey + '" placeholder="https://embed69.org/f/tt…-1x01/">' +
-                    '<button type="button" class="btn btn-primary btn-xs" data-ep-embed-btn="1" data-s="' + sIdx + '" data-e="' + eIdx + '">Descifrar</button>' +
+      var seasonOpen = Boolean(state.editor.openSeasons && state.editor.openSeasons[sIdx]);
+      var bodySectionHtml = '';
+      if (seasonOpen) {
+        var epsHtml = season.episodes.length
+          ? season.episodes.map(function(ep, eIdx) {
+              var epKey = sIdx + ':' + eIdx;
+              var isOpen = state.editor.openEpisodeKey === epKey;
+              var srvCount = (ep.servers || []).filter(function(sv) { return sv && sv.url && sv.url.trim(); }).length;
+              var bodyHtml = '';
+              if (isOpen) {
+                bodyHtml = '<div class="ep-editor-body">' +
+                  '<div class="form-grid-3">' +
+                    '<div class="field-group"><label class="field-label">Episodio #</label><input class="input input-sm mono" type="number" min="1" data-ep-field="number" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.number) + '"></div>' +
+                    '<div class="field-group"><label class="field-label">Título del episodio</label><input class="input input-sm" type="text" data-ep-field="title" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.title) + '"></div>' +
+                    '<div class="field-group"><label class="field-label">Duración (min)</label><input class="input input-sm mono" type="number" min="1" data-ep-field="duration" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.duration || '') + '" placeholder="45"></div>' +
+                  '</div>' +
+                  '<div class="form-grid-2">' +
+                    '<div class="field-group"><label class="field-label">Imagen del episodio (URL)</label><input class="input input-sm" type="url" data-ep-field="image" data-s="' + sIdx + '" data-e="' + eIdx + '" value="' + esc(ep.image || '') + '" placeholder="Opcional"></div>' +
+                    '<div class="field-group" style="justify-content:flex-end"><label class="check-inline" style="min-height:34px"><input type="checkbox" data-ep-field="premiere" data-s="' + sIdx + '" data-e="' + eIdx + '"' + (ep.premiere ? ' checked' : '') + '><span>Marcar como estreno</span></label></div>' +
+                  '</div>' +
+                  '<div class="field-group"><label class="field-label">Descripción</label><textarea class="textarea" rows="2" style="min-height:60px" data-ep-field="description" data-s="' + sIdx + '" data-e="' + eIdx + '">' + esc(ep.description || '') + '</textarea></div>' +
+                  '<div class="tool-box">' +
+                    '<p class="tool-box-title">Descifrar embed69 para S' + esc(season.number) + 'E' + esc(ep.number) + '</p>' +
+                    '<div class="row">' +
+                      '<input class="input input-sm" type="url" style="flex:1 1 200px" data-ep-embed-input="' + epKey + '" placeholder="https://embed69.org/f/tt…-1x01/">' +
+                      '<button type="button" class="btn btn-primary btn-xs" data-ep-embed-btn="1" data-s="' + sIdx + '" data-e="' + eIdx + '">Descifrar</button>' +
+                    '</div>' +
+                  '</div>' +
+                  '<div class="row-between">' +
+                    '<span class="field-label">Servidores del episodio (' + ep.servers.length + ')</span>' +
+                    '<button type="button" class="btn btn-xs" data-ep-add-srv="1" data-s="' + sIdx + '" data-e="' + eIdx + '">+ Agregar servidor</button>' +
+                  '</div>' +
+                  '<div class="server-editor-list" data-ep-srv-list="1" data-s="' + sIdx + '" data-e="' + eIdx + '">' +
+                    (ep.servers.length
+                      ? ep.servers.map(function(sv, svIdx) {
+                          return renderServerRowHtml(sv, svIdx, 'data-s="' + sIdx + '" data-e="' + eIdx + '"');
+                        }).join('')
+                      : '<div class="notice">Sin servidores aún para este episodio.</div>') +
+                  '</div>' +
+                '</div>';
+              }
+
+              return '<div class="ep-editor-card">' +
+                '<div class="ep-editor-head">' +
+                  '<div><span class="mono" style="font-weight:600">E' + String(ep.number).padStart(2, '0') + '</span> <strong>' + esc(ep.title || ('Episodio ' + ep.number)) + '</strong>' +
+                  '<span class="field-hint" data-ep-srv-badge="' + epKey + '" style="margin-left:8px">' + srvCount + ' srv' + (ep.duration ? (' · ' + ep.duration + 'm') : '') + '</span></div>' +
+                  '<div class="action-group">' +
+                    '<button type="button" class="btn btn-xs" data-ep-toggle="' + epKey + '">' + (isOpen ? 'Cerrar' : 'Editar / Servidores') + '</button>' +
+                    '<button type="button" class="btn btn-danger btn-xs" data-ep-del="1" data-s="' + sIdx + '" data-e="' + eIdx + '">Eliminar</button>' +
                   '</div>' +
                 '</div>' +
-                '<div class="row-between">' +
-                  '<span class="field-label">Servidores del episodio (' + ep.servers.length + ')</span>' +
-                  '<button type="button" class="btn btn-xs" data-ep-add-srv="1" data-s="' + sIdx + '" data-e="' + eIdx + '">+ Agregar servidor</button>' +
-                '</div>' +
-                '<div class="server-editor-list" data-ep-srv-list="1" data-s="' + sIdx + '" data-e="' + eIdx + '">' +
-                  (ep.servers.length
-                    ? ep.servers.map(function(sv, svIdx) {
-                        return renderServerRowHtml(sv, svIdx, 'data-s="' + sIdx + '" data-e="' + eIdx + '"');
-                      }).join('')
-                    : '<div class="notice">Sin servidores aún para este episodio.</div>') +
-                '</div>' +
+                bodyHtml +
               '</div>';
-            }
-
-            return '<div class="ep-editor-card">' +
-              '<div class="ep-editor-head">' +
-                '<div><span class="mono" style="font-weight:600">E' + String(ep.number).padStart(2, '0') + '</span> <strong>' + esc(ep.title || ('Episodio ' + ep.number)) + '</strong>' +
-                '<span class="field-hint" data-ep-srv-badge="' + epKey + '" style="margin-left:8px">' + srvCount + ' srv' + (ep.duration ? (' · ' + ep.duration + 'm') : '') + '</span></div>' +
-                '<div class="action-group">' +
-                  '<button type="button" class="btn btn-xs" data-ep-toggle="' + epKey + '">' + (isOpen ? 'Cerrar' : 'Editar / Servidores') + '</button>' +
-                  '<button type="button" class="btn btn-danger btn-xs" data-ep-del="1" data-s="' + sIdx + '" data-e="' + eIdx + '">Eliminar</button>' +
-                '</div>' +
-              '</div>' +
-              bodyHtml +
-            '</div>';
-          }).join('')
-        : '<div class="notice">Esta temporada no tiene episodios todavía. Pulsa «+ Episodio».</div>';
+            }).join('')
+          : '<div class="notice">Esta temporada no tiene episodios todavía. Pulsa «+ Episodio».</div>';
+        bodySectionHtml = '<div class="season-editor-body">' + epsHtml + '</div>';
+      }
 
       return '<div class="season-editor-card">' +
         '<div class="season-editor-head">' +
-          '<div><strong>Temporada ' + esc(season.number) + '</strong> <span class="field-hint">· ' + season.episodes.length + ' episodios</span></div>' +
+          '<div><strong>' + esc(formatSeasonHeading(season)) + '</strong> <span class="field-hint">· ' + season.episodes.length + ' episodios</span></div>' +
           '<div class="action-group">' +
+            '<button type="button" class="btn btn-xs" data-season-toggle="' + sIdx + '">' + (seasonOpen ? 'Contraer' : 'Ver episodios') + '</button>' +
             '<button type="button" class="btn btn-primary btn-xs" data-season-add-ep="' + sIdx + '">+ Episodio</button>' +
             '<button type="button" class="btn btn-danger btn-xs" data-season-del="' + sIdx + '">Eliminar temporada</button>' +
           '</div>' +
         '</div>' +
-        '<div class="season-editor-body">' + epsHtml + '</div>' +
+        bodySectionHtml +
       '</div>';
     }).join('');
   }
@@ -1973,7 +2047,9 @@ export const ADMIN_SCRIPT = `
     for (var i = 0; i < state.editor.draft.seasons.length; i++) {
       if (state.editor.draft.seasons[i].number > maxNum) maxNum = state.editor.draft.seasons[i].number;
     }
-    state.editor.draft.seasons.push({ number: maxNum + 1, episodes: [] });
+    var newIdx = state.editor.draft.seasons.length;
+    state.editor.draft.seasons.push({ number: maxNum + 1, title: '', episodes: [] });
+    state.editor.openSeasons[newIdx] = true;
     renderSeriesSeasonsEditor();
     renderEditorPreview();
   });
@@ -2070,10 +2146,18 @@ export const ADMIN_SCRIPT = `
     var btn = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!btn) return;
 
+    if (btn.hasAttribute('data-season-toggle')) {
+      var st = Number(btn.getAttribute('data-season-toggle'));
+      state.editor.openSeasons[st] = !state.editor.openSeasons[st];
+      renderSeriesSeasonsEditor();
+      return;
+    }
+
     if (btn.hasAttribute('data-season-add-ep')) {
       var si = Number(btn.getAttribute('data-season-add-ep'));
       var season = state.editor.draft.seasons[si];
       if (!season) return;
+      state.editor.openSeasons[si] = true;
       var maxE = 0;
       for (var i = 0; i < season.episodes.length; i++) {
         if (season.episodes[i].number > maxE) maxE = season.episodes[i].number;
@@ -2191,11 +2275,11 @@ export const ADMIN_SCRIPT = `
     }
   });
 
-  /* ---- Herramienta Auto-completar desde URL Pelisplushd ---- */
+  /* ---- Herramienta Auto-completar desde URL (Pelisplushd + ViX) ---- */
   el('edImportUrlBtn').addEventListener('click', function() {
     var url = (el('edImportUrlInput').value || '').trim();
     if (!url) {
-      showToast('Pega una URL de pelisplushd.bz/pelicula/… o /serie/…', 'warn');
+      showToast('Pega una URL de vix.com/es-es/detail/… o pelisplushd.bz/…', 'warn');
       return;
     }
     var btn = this;
@@ -2209,7 +2293,11 @@ export const ADMIN_SCRIPT = `
         state.editor.draft = titleToDraft(res.title);
         state.editor.slugAuto = false;
         hydrateEditorFields();
-        showToast('Ficha importada al formulario — revisa y guarda', 'ok');
+        var srcName = sourceLabel(res.title.source) || 'origen';
+        var extra = res.title.type === 'series' && res.title.episodesCount
+          ? (' (' + fmtNum(res.title.episodesCount) + ' episodios)')
+          : '';
+        showToast('Ficha de ' + srcName + ' importada al editor' + extra, 'ok');
       })
       .catch(function(err) {
         showEditorNotice('No se pudo importar desde la URL: ' + err.message, 'error');
@@ -2444,6 +2532,8 @@ export const ADMIN_SCRIPT = `
       t.year ? String(t.year) : 'Sin año',
       t.rating && t.rating.value != null ? ('Rating ' + t.rating.value + '/10') : 'Sin rating'
     ];
+    var detSrc = sourceLabel(t.source);
+    if (detSrc) parts.push(detSrc + (t.accessTier === 'free' ? ' Gratis' : t.accessTier === 'premium' ? ' Premium' : ''));
     if (t.id != null) parts.push('ID ' + t.id);
     if (t.imdbId) parts.push(t.imdbId);
     el('modalMeta').innerHTML = parts.map(function(p) { return '<span>' + esc(p) + '</span>'; }).join('<span aria-hidden="true">·</span>');
@@ -2511,7 +2601,7 @@ export const ADMIN_SCRIPT = `
         '<div style="display:flex;flex-direction:column;gap:8px">' +
         t.seasons.map(function(s, idx) {
           return '<details class="season-block"' + (idx === 0 ? ' open' : '') + '>' +
-            '<summary>Temporada ' + esc(s.number) + ' · ' + s.episodes.length + ' episodios</summary>' +
+            '<summary>' + esc(formatSeasonHeading(s)) + ' · ' + s.episodes.length + ' episodios</summary>' +
             '<div class="ep-list">' +
             s.episodes.map(function(ep) {
               var epKey = ep.season + 'x' + ep.number;
@@ -2615,10 +2705,281 @@ export const ADMIN_SCRIPT = `
   el('closeModalBtn').addEventListener('click', closeModal);
   el('detailModal').addEventListener('click', function(e) { if (e.target === this) closeModal(); });
 
+  /* ---- Explorador e Importador ViX (Modal) ---- */
+  function showVixNotice(text, kind) {
+    var box = el('vixNotice');
+    if (!box) return;
+    if (!text) {
+      box.hidden = true;
+      box.textContent = '';
+      box.className = 'notice';
+      return;
+    }
+    box.hidden = false;
+    box.textContent = text;
+    box.className = 'notice' + (kind === 'error' ? ' notice-error' : kind === 'ok' ? ' notice-ok' : kind === 'warn' ? ' notice-warn' : '');
+  }
+
+  function syncVixControls() {
+    var typeButtons = document.querySelectorAll('[data-vix-type]');
+    for (var i = 0; i < typeButtons.length; i++) {
+      typeButtons[i].setAttribute('aria-pressed', typeButtons[i].getAttribute('data-vix-type') === state.vix.type ? 'true' : 'false');
+    }
+    var hubButtons = document.querySelectorAll('[data-vix-hub]');
+    for (var j = 0; j < hubButtons.length; j++) {
+      var active = state.vix.mode === 'browse' && hubButtons[j].getAttribute('data-vix-hub') === state.vix.hub;
+      hubButtons[j].classList.toggle('is-active', active);
+    }
+  }
+
+  function openVixModal() {
+    el('vixModal').hidden = false;
+    showVixNotice('', '');
+    syncVixControls();
+    if (!state.vix.loadedOnce) {
+      loadVixBrowse(state.vix.hub);
+    }
+    if (el('vixSearchInput')) el('vixSearchInput').focus();
+  }
+
+  function closeVixModal() {
+    el('vixModal').hidden = true;
+  }
+
+  function renderVixResults() {
+    var grid = el('vixResultsGrid');
+    var meta = el('vixResultsMeta');
+    if (!grid) return;
+
+    if (state.vix.loading) {
+      meta.textContent = 'Consultando vix.com…';
+      grid.innerHTML = '<div class="notice" style="grid-column:1/-1">Cargando títulos directamente desde ViX…</div>';
+      return;
+    }
+
+    var items = state.vix.items || [];
+    if (!items.length) {
+      meta.textContent = '0 resultados';
+      grid.innerHTML = '<div class="notice" style="grid-column:1/-1">No se encontraron títulos en ViX para esta consulta. Prueba con otro término o pega una URL directa arriba.</div>';
+      return;
+    }
+
+    meta.textContent = fmtNum(items.length) + (items.length === 1 ? ' título encontrado' : ' títulos encontrados');
+    grid.innerHTML = items.map(function(item) {
+      var typeLabel = item.type === 'series' ? 'Serie' : 'Película';
+      var tierLabel = item.accessTier === 'premium' ? 'ViX Premium' : 'ViX Gratis';
+      var initial = (item.title || '?').slice(0, 2).toUpperCase();
+      var posterHtml = item.poster
+        ? '<img class="media-card-poster" src="' + esc(item.poster) + '" alt="Portada de ' + esc(item.title) + '" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display=\\'none\\';this.nextElementSibling.style.display=\\'flex\\'">' +
+          '<div class="media-card-fallback" style="display:none"><span class="media-card-fallback-code">' + esc(initial) + '</span><span>' + esc(typeLabel) + '</span></div>'
+        : '<div class="media-card-fallback"><span class="media-card-fallback-code">' + esc(initial) + '</span><span>' + esc(typeLabel) + '</span></div>';
+
+      var metaBits = [typeLabel];
+      if (item.year) metaBits.push(String(item.year));
+      metaBits.push(tierLabel);
+      var isImported = Boolean(state.vix.imported[item.url]);
+
+      return '<article class="vix-card">' +
+        '<div class="vix-card-poster-wrap">' + posterHtml + '</div>' +
+        '<div class="vix-card-body">' +
+          '<div class="vix-card-title" title="' + esc(item.title) + '">' + esc(item.title) + '</div>' +
+          '<div class="vix-card-meta">' + esc(metaBits.join(' · ')) + '</div>' +
+          '<div class="vix-card-actions">' +
+            '<button type="button" class="btn btn-xs" data-vix-edit-url="' + esc(item.url) + '">Editar</button>' +
+            '<button type="button" class="btn ' + (isImported ? '' : 'btn-primary ') + 'btn-xs" data-vix-save-url="' + esc(item.url) + '">' + (isImported ? 'Importado' : '+ Catálogo') + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</article>';
+    }).join('');
+  }
+
+  function loadVixBrowse(hub) {
+    state.vix.mode = 'browse';
+    state.vix.hub = hub || '/ondemand';
+    state.vix.loading = true;
+    state.vix.loadedOnce = true;
+    showVixNotice('', '');
+    syncVixControls();
+    renderVixResults();
+
+    var params = new URLSearchParams();
+    params.set('hub', state.vix.hub);
+    params.set('limit', '30');
+    if (state.vix.type) params.set('type', state.vix.type);
+
+    api('/api/tools/vix/browse?' + params.toString(), { method: 'GET' })
+      .then(parseJsonResponse)
+      .then(function(res) {
+        state.vix.items = Array.isArray(res.items) ? res.items : [];
+      })
+      .catch(function(err) {
+        state.vix.items = [];
+        showVixNotice(err.message, 'error');
+      })
+      .finally(function() {
+        state.vix.loading = false;
+        renderVixResults();
+      });
+  }
+
+  function loadVixSearch(q) {
+    var clean = String(q || '').trim();
+    if (!clean) {
+      loadVixBrowse(state.vix.hub);
+      return;
+    }
+    state.vix.mode = 'search';
+    state.vix.q = clean;
+    state.vix.loading = true;
+    state.vix.loadedOnce = true;
+    showVixNotice('', '');
+    syncVixControls();
+    renderVixResults();
+
+    var params = new URLSearchParams();
+    params.set('q', clean);
+    params.set('limit', '24');
+    if (state.vix.type) params.set('type', state.vix.type);
+
+    api('/api/tools/vix/search?' + params.toString(), { method: 'GET' })
+      .then(parseJsonResponse)
+      .then(function(res) {
+        state.vix.items = Array.isArray(res.items) ? res.items : [];
+      })
+      .catch(function(err) {
+        state.vix.items = [];
+        showVixNotice(err.message, 'error');
+      })
+      .finally(function() {
+        state.vix.loading = false;
+        renderVixResults();
+      });
+  }
+
+  function importVixUrl(rawUrl, saveNow, triggerBtn) {
+    var url = String(rawUrl || '').trim();
+    if (!url) {
+      showVixNotice('Pega una URL de ViX primero (ej. https://vix.com/es-es/detail/series-502).', 'warn');
+      return;
+    }
+    var origText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = saveNow ? 'Importando…' : 'Extrayendo…';
+    }
+    showVixNotice('', '');
+
+    api('/api/tools/vix/import', {
+      method: 'POST',
+      body: JSON.stringify({ url: url, save: Boolean(saveNow) })
+    })
+      .then(parseJsonResponse)
+      .then(function(res) {
+        if (!res || !res.title) throw new Error('Respuesta incompleta de ViX.');
+        var t = res.title;
+        if (saveNow) {
+          state.vix.imported[url] = true;
+          var summary = t.type === 'series'
+            ? (fmtNum(t.seasonsCount || 0) + ' temp., ' + fmtNum(t.episodesCount || 0) + ' episodios')
+            : (fmtNum((t.servers && t.servers.length) || 0) + ' servidor ViX');
+          showVixNotice('Guardado en catálogo: ' + t.title + ' (' + summary + ').', 'ok');
+          showToast('Importado desde ViX: ' + t.title, 'ok');
+          loadStatus();
+          loadGenres();
+          hydrateDynamicEndpoints();
+          if (state.view === 'explorer') loadExplorer();
+          renderVixResults();
+        } else {
+          state.editor.mode = 'create';
+          state.editor.targetType = null;
+          state.editor.targetSlug = null;
+          state.editor.slugAuto = false;
+          state.editor.openEpisodeKey = '';
+          state.editor.draft = titleToDraft(t);
+          closeVixModal();
+          setView('editor');
+          hydrateEditorFields();
+          setEditorTab('general');
+          showToast('Cargado desde ViX en Editor Studio: ' + t.title, 'ok');
+        }
+      })
+      .catch(function(err) {
+        showVixNotice('Error al importar de ViX: ' + err.message, 'error');
+        showToast(err.message, 'error');
+      })
+      .finally(function() {
+        if (triggerBtn) {
+          var isCardBtn = triggerBtn.hasAttribute('data-vix-save-url');
+          triggerBtn.disabled = false;
+          triggerBtn.textContent = (isCardBtn && saveNow && state.vix.imported[url]) ? 'Importado' : origText;
+        }
+      });
+  }
+
+  el('closeVixModalBtn').addEventListener('click', closeVixModal);
+  el('vixModal').addEventListener('click', function(e) { if (e.target === this) closeVixModal(); });
+
+  el('vixDirectEditBtn').addEventListener('click', function() {
+    importVixUrl(el('vixDirectUrlInput').value, false, this);
+  });
+  el('vixDirectSaveBtn').addEventListener('click', function() {
+    importVixUrl(el('vixDirectUrlInput').value, true, this);
+  });
+  el('vixDirectUrlInput').addEventListener('keydown', function(e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      importVixUrl(this.value, true, el('vixDirectSaveBtn'));
+    }
+  });
+
+  el('vixSearchBtn').addEventListener('click', function() {
+    loadVixSearch(el('vixSearchInput').value);
+  });
+  el('vixSearchInput').addEventListener('keydown', function(e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      loadVixSearch(this.value);
+    }
+  });
+
+  var vixTypeBtns = document.querySelectorAll('[data-vix-type]');
+  for (var vt = 0; vt < vixTypeBtns.length; vt++) {
+    vixTypeBtns[vt].addEventListener('click', function() {
+      state.vix.type = this.getAttribute('data-vix-type') || '';
+      syncVixControls();
+      if (state.vix.mode === 'search' && state.vix.q) loadVixSearch(state.vix.q);
+      else loadVixBrowse(state.vix.hub);
+    });
+  }
+
+  var vixHubBtns = document.querySelectorAll('[data-vix-hub]');
+  for (var vh = 0; vh < vixHubBtns.length; vh++) {
+    vixHubBtns[vh].addEventListener('click', function() {
+      el('vixSearchInput').value = '';
+      state.vix.q = '';
+      loadVixBrowse(this.getAttribute('data-vix-hub') || '/ondemand');
+    });
+  }
+
+  el('vixResultsGrid').addEventListener('click', function(e) {
+    var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!btn) return;
+    var editUrl = btn.getAttribute('data-vix-edit-url');
+    if (editUrl) {
+      importVixUrl(editUrl, false, btn);
+      return;
+    }
+    var saveUrl = btn.getAttribute('data-vix-save-url');
+    if (saveUrl) {
+      importVixUrl(saveUrl, true, btn);
+    }
+  });
+
   /* ---- Atajos de teclado globales ---- */
   document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
       if (!el('confirmModal').hidden) { closeConfirm(false); return; }
+      if (!el('vixModal').hidden) { closeVixModal(); return; }
       if (!el('detailModal').hidden) { closeModal(); return; }
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && state.view === 'editor') {
@@ -2711,12 +3072,12 @@ export const ADMIN_SCRIPT = `
     var localEl = el('localCliSnippet');
     if (localEl) {
       localEl.textContent =
-        '# 1. Catálogo completo con todos los episodios y servidores reales (0 cuota Cloudflare)\\n' +
-        'npm run scrape -- --mode=full --publish=cf\\n' +
-        '# 2. Actualizar solo títulos nuevos en segundos (incremental)\\n' +
-        'npm run scrape -- --mode=full --incremental --publish=cf\\n' +
-        '# 3. Publicar un out/ ya generado directo a los 64 shards KV\\n' +
-        'npm run publish:cf';
+        '# 1. Pelisplushd + ViX combinados en un solo catálogo (0 cuota Cloudflare)\\n' +
+        'npm run scrape -- --source=all --mode=full --publish=cf\\n' +
+        '# 2. Extraer solo ViX y combinarlo con tu catálogo actual en out/\\n' +
+        'npm run scrape -- --source=vix --mode=full --merge --publish=cf\\n' +
+        '# 3. Actualizar solo Pelisplushd incremental + publicar a 64 shards KV\\n' +
+        'npm run scrape -- --source=pelisplushd --mode=full --incremental --publish=cf';
     }
     el('curlSnippet').textContent =
       'JOB=$(curl -s -X POST ' + origin + '/api/scrape -H "Content-Type: application/json" -d \\'{"mode":"lite","pageLimit":1}\\' | jq -r .jobId)\\n' +
@@ -2844,7 +3205,7 @@ export const ADMIN_SCRIPT = `
   });
 
   el('copyApiRespBtn').addEventListener('click', function() { if (state.lastApiJson) copyText(state.lastApiJson, this); });
-  el('copyLocalCliBtn').addEventListener('click', function() { copyText('npm run scrape -- --mode=full --publish=cf', this); });
+  el('copyLocalCliBtn').addEventListener('click', function() { copyText('npm run scrape -- --source=all --mode=full --publish=cf', this); });
   el('copyFetchBtn').addEventListener('click', function() { copyText(el('fetchSnippet').textContent, this); });
   el('copyCurlBtn').addEventListener('click', function() { copyText(el('curlSnippet').textContent, this); });
 

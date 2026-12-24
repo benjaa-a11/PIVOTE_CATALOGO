@@ -46,24 +46,31 @@ function fmtSec(sec) {
 const argv = parseArgs(process.argv.slice(2));
 if (argv.help === 'true' || argv.h === 'true') {
   console.log(`
-Pivote · Extractor Local (0 consumo Cloudflare)
+Pivote · Extractor Local Multi-Fuente (0 consumo Cloudflare)
 
 Opciones:
-  --mode=fast|lite|full   Modo de extracción (default: fast)
-                          fast: fichas completas + IMDb ID (servidores reales al instante bajo demanda)
-                          lite: fichas + servidores reales descifrados de todas las películas
-                          full: fichas + todos los episodios + servidores reales de todo
-  --pages=N               Límite de páginas por sección (default: 0 = catálogo completo)
-  --concurrency=N         Conexiones simultáneas adaptativas (default: 20, máx: 40)
-  --incremental           Omite títulos ya guardados en out/catalog.json
-  --retry-empty           En modo incremental, reintenta títulos/episodios que quedaron sin servidores (404 previo)
-  --resume                Reanuda desde el último checkpoint si se interrumpió
-  --out=DIR               Carpeta de salida (default: out)
-  --publish=cf|URL        Publica al terminar directo a Cloudflare KV ("cf") o vía /api/import ("https://...")
+  --source=pelisplushd|vix|all  Fuente a extraer (default: pelisplushd)
+                                pelisplushd: catálogo de pelisplushd.bz
+                                vix: catálogo de películas, series y novelas de vix.com
+                                all: ambas fuentes combinadas sin colisiones
+  --merge                       Conserva en out/ los títulos previos de otras fuentes (ideal con --source=vix)
+  --mode=fast|lite|full         Modo de extracción (default: fast)
+                                fast: fichas rápidas (episodios bajo demanda)
+                                lite: fichas + servidores reales películas (+ episodios ViX)
+                                full: fichas + todos los episodios + servidores reales de todo
+  --pages=N                     Límite de páginas/carruseles por sección (default: 0 = catálogo completo)
+  --concurrency=N               Conexiones simultáneas adaptativas (default: 20, máx: 40)
+  --incremental                 Omite títulos ya guardados en out/catalog.json
+  --retry-empty                 En modo incremental, reintenta títulos/episodios que quedaron sin servidores (404 previo)
+  --resume                      Reanuda desde el último checkpoint si se interrumpió
+  --out=DIR                     Carpeta de salida (default: out)
+  --publish=cf|URL              Publica al terminar directo a Cloudflare KV ("cf") o vía /api/import ("https://...")
 `);
   process.exit(0);
 }
 
+const source = argv.source === 'vix' || argv.source === 'all' ? argv.source : 'pelisplushd';
+const merge = argv.merge === 'true' || argv.merge === '1';
 const mode = argv.mode === 'lite' || argv.mode === 'full' ? argv.mode : 'fast';
 const pages = argv.pages ? Number(argv.pages) : 0;
 const concurrency = argv.concurrency ? Number(argv.concurrency) : (mode === 'fast' ? 24 : 18);
@@ -74,13 +81,15 @@ const outDir = argv.out ? path.resolve(argv.out) : path.join(ROOT, 'out');
 const publishTarget = argv.publish || '';
 
 console.log(
-  `[pivote] Iniciando extracción local (0 cuota Cloudflare) · modo=${mode} · concurrencia=${concurrency}` +
-  `${pages > 0 ? ` · límite=${pages} págs/sección` : ' · catálogo completo'}` +
-  `${incremental ? ' · incremental' : ''}${retryEmpty ? ' · retry-empty' : ''}${resume ? ' · resume' : ''}`,
+  `[pivote] Iniciando extracción local (0 cuota Cloudflare) · fuente=${source} · modo=${mode} · concurrencia=${concurrency}` +
+  `${pages > 0 ? ` · límite=${pages}` : ' · catálogo completo'}` +
+  `${merge ? ' · merge' : ''}${incremental ? ' · incremental' : ''}${retryEmpty ? ' · retry-empty' : ''}${resume ? ' · resume' : ''}`,
 );
 
 let lastPhase = '';
 const result = await runLocalScrape({
+  source,
+  merge,
   mode,
   pages,
   concurrency,

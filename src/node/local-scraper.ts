@@ -10,11 +10,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { LIST_ENDPOINTS, SOURCE_ORIGIN } from '../core/config.ts';
+import { LIST_ENDPOINTS, SOURCE_ORIGIN, VIX_ORIGIN } from '../core/config.ts';
 import { fetchJson, fetchText, HttpError } from '../core/http.ts';
 import { makeTitle, serializeArtifacts, sortTitles } from '../core/normalize.ts';
 import { parseDetail, parseEpisodePayload, parseListPage, type ListingItem } from '../core/parse.ts';
 import { isEmbedAggregatorUrl, resolveServers, stripAggregatorServers } from '../core/servers.ts';
+import { discoverVixCatalog, fetchVixTitle, isVixUrl, type VixDiscoveredItem } from '../core/vix.ts';
 import {
   SCHEMA_VERSION,
   type Catalog,
@@ -28,8 +29,14 @@ import {
   type TitleType,
 } from '../core/types.ts';
 
+export type ScrapeSourceTarget = 'pelisplushd' | 'vix' | 'all';
+
 export interface LocalScrapeOptions {
   mode?: ScrapeMode;
+  /** Fuente(s) a extraer: pelisplushd (default), vix o all (ambas combinadas). */
+  source?: ScrapeSourceTarget;
+  /** Conservar en out/ los títulos previos de otras fuentes (ej. al correr --source=vix --merge). */
+  merge?: boolean;
   pages?: number;
   concurrency?: number;
   incremental?: boolean;
@@ -246,6 +253,10 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
   const mode: ScrapeMode = options.mode === 'lite' || options.mode === 'full' ? options.mode : 'fast';
+  const source: ScrapeSourceTarget = options.source === 'vix' || options.source === 'all' ? options.source : 'pelisplushd';
+  const includePelis = source === 'pelisplushd' || source === 'all';
+  const includeVix = source === 'vix' || source === 'all';
+  const mergeExisting = Boolean(options.merge);
   const maxConcurrency = Math.max(1, Math.min(40, Math.floor(options.concurrency ?? 20)));
   const pageLimit = options.pages && options.pages > 0 ? Math.floor(options.pages) : 0;
   const incremental = Boolean(options.incremental);
@@ -253,21 +264,29 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
   const resume = Boolean(options.resume);
   const outDir = path.resolve(options.outDir);
   const cacheDir = path.resolve(options.cacheDir ?? path.join(outDir, '.checkpoint'));
-  const checkpointPath = path.join(cacheDir, `titles-${mode}.ndjson`);
+  const checkpointPath = path.join(cacheDir, `titles-${source}-${mode}.ndjson`);
 
   await fs.mkdir(outDir, { recursive: true });
   await fs.mkdir(cacheDir, { recursive: true });
 
-  // Precargar títulos existentes (incremental y/o checkpoint de reanudación)
+  // Precargar títulos existentes (incremental, merge multi-fuente y/o checkpoint de reanudación)
   const reusedMap = new Map<string, Title>();
+  const reusedByUrl = new Map<string, Title>();
+  const preservedOtherSource = new Map<string, Title>();
   const alreadyFullSeriesKeys = new Set<string>();
   let prevCatalogMode: ScrapeMode | null = null;
-  if (incremental) {
+  if (incremental || mergeExisting) {
     const prev = await loadExistingTitles(path.join(outDir, 'catalog.json'));
     prevCatalogMode = prev.mode;
     for (const [k, v] of prev.titles) {
-      if (canReuseTitle(v, mode, prevCatalogMode, retryEmpty)) {
+      const itemSource = v.source ?? (isVixUrl(v.url) ? 'vix' : 'pelisplushd');
+      const isTargeted = (itemSource === 'vix' && includeVix) || (itemSource !== 'vix' && includePelis);
+      if (mergeExisting && !isTargeted) {
+        preservedOtherSource.set(k, v);
+      }
+      if (incremental && canReuseTitle(v, mode, prevCatalogMode, retryEmpty)) {
         reusedMap.set(k, v);
+        if (v.url) reusedByUrl.set(v.url, v);
         if (v.type === 'series' && prevCatalogMode === 'full' && !retryEmpty) {
           alreadyFullSeriesKeys.add(k);
         }
@@ -279,6 +298,7 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
     for (const [k, v] of ckpt) {
       if (canReuseTitle(v, mode, mode, retryEmpty)) {
         reusedMap.set(k, v);
+        if (v.url) reusedByUrl.set(v.url, v);
         if (v.type === 'series' && mode === 'full' && !retryEmpty) {
           alreadyFullSeriesKeys.add(k);
         }
@@ -291,102 +311,141 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
   let errors = 0;
   let notFoundWrappers = 0;
 
-  // FASE 1: Descubrir listados de películas y series en paralelo
+  // FASE 1: Descubrir listados de Pelisplushd y/o ViX
   const discoverStart = Date.now();
-  const [movieP1Res, seriesP1Res] = await Promise.allSettled([
-    fetchText(LIST_ENDPOINTS.movie, { retries: 3, timeoutMs: 12_000, retryBaseMs: 300 }),
-    fetchText(LIST_ENDPOINTS.series, { retries: 3, timeoutMs: 12_000, retryBaseMs: 300 }),
-  ]);
-
-  if (movieP1Res.status === 'rejected' && seriesP1Res.status === 'rejected') {
-    throw new Error(`No se pudo conectar con ${SOURCE_ORIGIN}: ${String(movieP1Res.reason)}`);
-  }
-
-  const movieP1 = movieP1Res.status === 'fulfilled'
-    ? parseListPage(movieP1Res.value, LIST_ENDPOINTS.movie)
-    : (errors++, { items: [] as ListingItem[], maxPage: 0 });
-  const seriesP1 = seriesP1Res.status === 'fulfilled'
-    ? parseListPage(seriesP1Res.value, LIST_ENDPOINTS.series)
-    : (errors++, { items: [] as ListingItem[], maxPage: 0 });
-
-  const maxMoviePages = pageLimit ? Math.min(movieP1.maxPage, pageLimit) : movieP1.maxPage;
-  const maxSeriesPages = pageLimit ? Math.min(seriesP1.maxPage, pageLimit) : seriesP1.maxPage;
-
   const discovered = new Map<string, ListingItem>();
-  for (const item of [...movieP1.items, ...seriesP1.items]) {
-    const k = titleKey(item.type, item.slug);
-    if (!discovered.has(k)) discovered.set(k, item);
-  }
+  let vixDiscoveredItems: VixDiscoveredItem[] = [];
 
-  const pageTasks: Array<{ type: TitleType; page: number }> = [];
-  for (let p = 2; p <= maxMoviePages; p++) pageTasks.push({ type: 'movie', page: p });
-  for (let p = 2; p <= maxSeriesPages; p++) pageTasks.push({ type: 'series', page: p });
+  if (includePelis) {
+    const [movieP1Res, seriesP1Res] = await Promise.allSettled([
+      fetchText(LIST_ENDPOINTS.movie, { retries: 3, timeoutMs: 12_000, retryBaseMs: 300 }),
+      fetchText(LIST_ENDPOINTS.series, { retries: 3, timeoutMs: 12_000, retryBaseMs: 300 }),
+    ]);
 
-  const totalPages = (maxMoviePages >= 1 ? 1 : 0) + (maxSeriesPages >= 1 ? 1 : 0) + pageTasks.length;
-  let pagesDone = (maxMoviePages >= 1 ? 1 : 0) + (maxSeriesPages >= 1 ? 1 : 0);
+    if (movieP1Res.status === 'rejected' && seriesP1Res.status === 'rejected') {
+      if (!includeVix) {
+        throw new Error(`No se pudo conectar con ${SOURCE_ORIGIN}: ${String(movieP1Res.reason)}`);
+      }
+      errors += 2;
+    } else {
+      const movieP1 = movieP1Res.status === 'fulfilled'
+        ? parseListPage(movieP1Res.value, LIST_ENDPOINTS.movie)
+        : (errors++, { items: [] as ListingItem[], maxPage: 0 });
+      const seriesP1 = seriesP1Res.status === 'fulfilled'
+        ? parseListPage(seriesP1Res.value, LIST_ENDPOINTS.series)
+        : (errors++, { items: [] as ListingItem[], maxPage: 0 });
 
-  options.onProgress?.({
-    phase: 'discover',
-    done: pagesDone,
-    total: totalPages,
-    errors,
-    skipped: 0,
-    ratePerSec: pagesDone / Math.max(0.2, (Date.now() - discoverStart) / 1000),
-    activeConcurrency: maxConcurrency,
-    message: `Películas: ${maxMoviePages} págs · Series: ${maxSeriesPages} págs`,
-  });
+      const maxMoviePages = pageLimit ? Math.min(movieP1.maxPage, pageLimit) : movieP1.maxPage;
+      const maxSeriesPages = pageLimit ? Math.min(seriesP1.maxPage, pageLimit) : seriesP1.maxPage;
 
-  if (pageTasks.length > 0) {
-    const pageResults = await mapAdaptive(
-      pageTasks,
-      maxConcurrency,
-      async (task) => {
-        const url = `${LIST_ENDPOINTS[task.type]}?page=${task.page}`;
-        try {
-          const html = await fetchText(url, {
-            retries: 2,
-            timeoutMs: 10_000,
-            retryBaseMs: 250,
-            maxRetryWaitMs: 2_500,
-          });
-          return parseListPage(html, url).items;
-        } catch {
-          errors++;
-          return [] as ListingItem[];
-        }
-      },
-      {
-        onItemDone: (done, _total, active) => {
-          const curDone = pagesDone + done;
-          if (curDone === totalPages || curDone % 10 === 0) {
-            options.onProgress?.({
-              phase: 'discover',
-              done: curDone,
-              total: totalPages,
-              errors,
-              skipped: 0,
-              ratePerSec: curDone / Math.max(0.2, (Date.now() - discoverStart) / 1000),
-              activeConcurrency: active,
-            });
-          }
-        },
-      },
-    );
-    for (const items of pageResults) {
-      for (const item of items) {
+      for (const item of [...movieP1.items, ...seriesP1.items]) {
         const k = titleKey(item.type, item.slug);
         if (!discovered.has(k)) discovered.set(k, item);
       }
+
+      const pageTasks: Array<{ type: TitleType; page: number }> = [];
+      for (let p = 2; p <= maxMoviePages; p++) pageTasks.push({ type: 'movie', page: p });
+      for (let p = 2; p <= maxSeriesPages; p++) pageTasks.push({ type: 'series', page: p });
+
+      const totalPages = (maxMoviePages >= 1 ? 1 : 0) + (maxSeriesPages >= 1 ? 1 : 0) + pageTasks.length;
+      const pagesDone = (maxMoviePages >= 1 ? 1 : 0) + (maxSeriesPages >= 1 ? 1 : 0);
+
+      options.onProgress?.({
+        phase: 'discover',
+        done: pagesDone,
+        total: totalPages,
+        errors,
+        skipped: 0,
+        ratePerSec: pagesDone / Math.max(0.2, (Date.now() - discoverStart) / 1000),
+        activeConcurrency: maxConcurrency,
+        message: `Pelisplushd -> Películas: ${maxMoviePages} págs · Series: ${maxSeriesPages} págs`,
+      });
+
+      if (pageTasks.length > 0) {
+        const pageResults = await mapAdaptive(
+          pageTasks,
+          maxConcurrency,
+          async (task) => {
+            const url = `${LIST_ENDPOINTS[task.type]}?page=${task.page}`;
+            try {
+              const html = await fetchText(url, {
+                retries: 2,
+                timeoutMs: 10_000,
+                retryBaseMs: 250,
+                maxRetryWaitMs: 2_500,
+              });
+              return parseListPage(html, url).items;
+            } catch {
+              errors++;
+              return [] as ListingItem[];
+            }
+          },
+          {
+            onItemDone: (done, _total, active) => {
+              const curDone = pagesDone + done;
+              if (curDone === totalPages || curDone % 10 === 0) {
+                options.onProgress?.({
+                  phase: 'discover',
+                  done: curDone,
+                  total: totalPages,
+                  errors,
+                  skipped: 0,
+                  ratePerSec: curDone / Math.max(0.2, (Date.now() - discoverStart) / 1000),
+                  activeConcurrency: active,
+                });
+              }
+            },
+          },
+        );
+        for (const items of pageResults) {
+          for (const item of items) {
+            const k = titleKey(item.type, item.slug);
+            if (!discovered.has(k)) discovered.set(k, item);
+          }
+        }
+      }
     }
-    pagesDone = totalPages;
+  }
+
+  if (includeVix) {
+    const vixDiscoverStart = Date.now();
+    options.onProgress?.({
+      phase: 'discover',
+      done: 0,
+      total: 1,
+      errors,
+      skipped: 0,
+      ratePerSec: 0,
+      activeConcurrency: 1,
+      message: 'Descubriendo catálogo de ViX (On Demand, Películas, Series, Novelas y Géneros)…',
+    });
+    vixDiscoveredItems = await discoverVixCatalog({
+      maxCarousels: pageLimit > 0 ? Math.max(2, pageLimit * 3) : 0,
+      maxCarouselPages: pageLimit > 0 ? Math.min(pageLimit, 3) : 12,
+      includeGenres: pageLimit === 0,
+      onProgress: (info) => {
+        options.onProgress?.({
+          phase: 'discover',
+          done: info.done,
+          total: Math.max(info.done, info.total),
+          errors,
+          skipped: 0,
+          ratePerSec: info.done / Math.max(0.2, (Date.now() - vixDiscoverStart) / 1000),
+          activeConcurrency: 1,
+          message: `ViX ${info.label ?? ''} -> ${info.discovered} títulos descubiertos`,
+        });
+      },
+    });
   }
 
   const allListings = [...discovered.values()];
-  const discoveredMovies = allListings.filter((i) => i.type === 'movie').length;
-  const discoveredSeries = allListings.filter((i) => i.type === 'series').length;
+  const discoveredMovies = allListings.filter((i) => i.type === 'movie').length
+    + vixDiscoveredItems.filter((i) => i.type === 'movie').length;
+  const discoveredSeries = allListings.filter((i) => i.type === 'series').length
+    + vixDiscoveredItems.filter((i) => i.type === 'series').length;
 
   // Separar títulos reutilizables (incremental/resume) vs pendientes de descargar
-  const finalTitles = new Map<string, Title>();
+  const finalTitles = new Map<string, Title>(preservedOtherSource);
   const pendingListings: ListingItem[] = [];
   for (const item of allListings) {
     const k = titleKey(item.type, item.slug);
@@ -398,7 +457,18 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
     }
   }
 
-  const skippedTitles = finalTitles.size;
+  const pendingVixItems: VixDiscoveredItem[] = [];
+  for (const item of vixDiscoveredItems) {
+    const existing = reusedByUrl.get(item.url);
+    if (existing) {
+      finalTitles.set(titleKey(existing.type, existing.slug), existing);
+    } else {
+      pendingVixItems.push(item);
+    }
+  }
+
+  const totalDiscoveredCount = allListings.length + vixDiscoveredItems.length;
+  const skippedTitles = totalDiscoveredCount - (pendingListings.length + pendingVixItems.length);
 
   // FASE 2: Extraer fichas (+ servidores reales de películas en lite/full)
   const enrichStart = Date.now();
@@ -415,7 +485,7 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
   options.onProgress?.({
     phase: 'enrichTitles',
     done: skippedTitles,
-    total: allListings.length,
+    total: totalDiscoveredCount,
     errors,
     skipped: skippedTitles,
     ratePerSec: 0,
@@ -476,7 +546,7 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
             options.onProgress?.({
               phase: 'enrichTitles',
               done: overallDone,
-              total: allListings.length,
+              total: totalDiscoveredCount,
               errors,
               notFoundWrappers,
               skipped: skippedTitles,
@@ -490,12 +560,61 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
     await flushCheckpoint();
   }
 
-  // FASE 3 (solo modo full): Extraer y descifrar servidores reales de todos los episodios
+  // FASE 2B: Extraer fichas completas de ViX (incluye temporadas y episodios vía SeasonDataQuery)
+  if (pendingVixItems.length > 0) {
+    const vixConcurrency = Math.min(maxConcurrency, 10);
+    const vixBaseDone = skippedTitles + pendingListings.length;
+    const vixStart = Date.now();
+    await mapAdaptive(
+      pendingVixItems,
+      vixConcurrency,
+      async (vixItem) => {
+        const title = await fetchVixTitle(vixItem.url, {
+          fetchEpisodes: mode !== 'fast',
+          seasonConcurrency: 4,
+          timeoutMs: 12_000,
+        });
+        const k = titleKey(title.type, title.slug);
+        finalTitles.set(k, title);
+        fetchedTitles++;
+        pendingWriteBuffer.push(`${JSON.stringify(title)}\n`);
+        if (pendingWriteBuffer.length >= 30) {
+          await flushCheckpoint();
+        }
+        return true;
+      },
+      {
+        onError: () => {
+          errors++;
+          return false;
+        },
+        onItemDone: (done, _total, active) => {
+          const overallDone = vixBaseDone + done;
+          if (done === pendingVixItems.length || done % 10 === 0) {
+            options.onProgress?.({
+              phase: 'enrichTitles',
+              done: overallDone,
+              total: totalDiscoveredCount,
+              errors,
+              notFoundWrappers,
+              skipped: skippedTitles,
+              ratePerSec: done / Math.max(0.2, (Date.now() - vixStart) / 1000),
+              activeConcurrency: active,
+            });
+          }
+        },
+      },
+    );
+    await flushCheckpoint();
+  }
+
+  // FASE 3 (solo modo full): Extraer y descifrar servidores reales de todos los episodios de Pelisplushd
   let fetchedEpisodes = 0;
   if (mode === 'full') {
     const epTasks: Array<{ seriesTitle: Title; seasonIndex: number; episodeIndex: number; ep: Episode }> = [];
     for (const [k, title] of finalTitles.entries()) {
       if (title.type !== 'series') continue;
+      if (title.source === 'vix' || isVixUrl(title.url)) continue; // ViX ya trajo todos sus episodios y servidores en Fase 2B
       // En modo incremental desde un catálogo `full` previo, no re-consultar episodios ya revisados (404s muertos).
       if (alreadyFullSeriesKeys.has(k)) continue;
       title.seasons.forEach((season, sIdx) => {
@@ -614,9 +733,15 @@ export async function runLocalScrape(options: LocalScrapeOptions): Promise<Local
   const finishedAt = new Date().toISOString();
   const durationMs = Math.max(0, Date.now() - startedMs);
 
+  const hasVix = all.some((t) => t.source === 'vix' || isVixUrl(t.url));
+  const hasPelis = all.some((t) => t.source !== 'vix' && !isVixUrl(t.url));
+  const metaSource = hasVix && hasPelis
+    ? `${SOURCE_ORIGIN} + ${VIX_ORIGIN}`
+    : (hasVix ? VIX_ORIGIN : SOURCE_ORIGIN);
+
   const meta: CatalogMeta = {
     schema: `pivote-catalog/${SCHEMA_VERSION}`,
-    source: SOURCE_ORIGIN,
+    source: metaSource,
     generatedAt: startedAt,
     finishedAt,
     durationMs,

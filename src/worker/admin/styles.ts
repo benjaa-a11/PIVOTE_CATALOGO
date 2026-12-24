@@ -1431,6 +1431,97 @@ export const ADMIN_STYLES = `
     max-width: 440px;
   }
 
+  .vix-dialog {
+    max-width: 960px;
+  }
+
+  .vix-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .vix-hub-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .genre-pick-btn.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .vix-results-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+    gap: 14px;
+  }
+
+  .vix-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transition: border-color 150ms var(--ease);
+  }
+
+  .vix-card:hover {
+    border-color: var(--border-hover);
+  }
+
+  .vix-card-poster-wrap {
+    aspect-ratio: 2 / 3;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .vix-card-body {
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex: 1;
+  }
+
+  .vix-card-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    line-height: 1.3;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .vix-card-meta {
+    font-size: 12px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .vix-card-actions {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    gap: 6px;
+  }
+
+  .vix-card-actions .btn {
+    flex: 1;
+    padding: 4px 6px;
+  }
+
   .modal-head {
     padding: 16px 22px;
     border-bottom: 1px solid var(--border);
@@ -1705,6 +1796,9 @@ export const ADMIN_STYLES = `
     .topbar .btn-sm { padding: 6px 10px; font-size: 12px; min-height: 36px; }
     .menu-toggle { min-height: 36px; padding: 0 9px; font-size: 13px; }
     .catalog-grid { grid-template-columns: minmax(0, 1fr); }
+    .vix-results-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .modal-backdrop { padding: 10px; }
+    .modal-head, .modal-body { padding: 14px; }
   }
 
   @media (prefers-reduced-motion: reduce) {

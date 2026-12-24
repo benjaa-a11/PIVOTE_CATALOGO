@@ -5,6 +5,7 @@ import { kvShardKey, SOURCE_ORIGIN } from '../core/config.ts';
 import { fetchJson, fetchText } from '../core/http.ts';
 import { parseDetail, parseEpisodePayload } from '../core/parse.ts';
 import { groupServers, isEmbedAggregatorUrl, resolveServers } from '../core/servers.ts';
+import { discoverVixCatalog, isVixUrl, searchVixCatalog } from '../core/vix.ts';
 import type { Episode, StreamServer, Title, TitleStub } from '../core/types.ts';
 import { KV_KEYS } from './env.ts';
 import type { Env } from './env.ts';
@@ -17,6 +18,7 @@ import {
   bulkDeleteTitles,
   CrudError,
   deleteTitle,
+  inferSourceFromUrl,
   previewTitleFromSourceUrl,
   resolveSingleEmbedUrl,
   upsertTitle,
@@ -198,6 +200,11 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
     return error('Parámetro "type" inválido. Usa "movie" o "series".', request, env, 400);
   }
 
+  const rawSource = url.searchParams.get('source')?.trim().toLowerCase() ?? '';
+  if (rawSource && rawSource !== 'pelisplushd' && rawSource !== 'vix' && rawSource !== 'manual') {
+    return error('Parámetro "source" inválido. Usa "pelisplushd", "vix" o "manual".', request, env, 400);
+  }
+
   const rawYear = url.searchParams.get('year')?.trim() ?? '';
   if (rawYear && !/^\d{4}$/.test(rawYear)) {
     return error('Parámetro "year" inválido. Debe ser un año de 4 dígitos.', request, env, 400);
@@ -235,6 +242,9 @@ async function handleSearch(request: Request, env: Env, url: URL): Promise<Respo
   let filtered = entries;
   if (rawType === 'movie' || rawType === 'series') {
     filtered = filtered.filter((e) => e.item.type === rawType);
+  }
+  if (rawSource) {
+    filtered = filtered.filter((e) => inferSourceFromUrl(e.item.url, e.item.source) === rawSource);
   }
   if (yearNum !== null) {
     filtered = filtered.filter((e) => e.item.year === yearNum);
@@ -672,13 +682,126 @@ async function handleImportUrlTool(request: Request, env: Env): Promise<Response
   }
   const body = await parseJsonObject(request);
   if (typeof body.url !== 'string' || !body.url.trim()) {
-    throw new CrudError('Envía { url: "https://pelisplushd.bz/pelicula/..." }.', 400);
+    throw new CrudError('Envía { url: "https://pelisplushd.bz/... o https://vix.com/es-es/detail/..." }.', 400);
   }
-  const title = await previewTitleFromSourceUrl(body.url);
+  const maxSeasons = typeof body.maxSeasons === 'number' && Number.isFinite(body.maxSeasons)
+    ? Math.max(0, Math.min(30, Math.floor(body.maxSeasons)))
+    : undefined;
+  const title = await previewTitleFromSourceUrl(body.url, { maxSeasons });
   return json({
     ok: true,
     title,
   }, request, env, 200, noStore);
+}
+
+async function handleVixSearchTool(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+  }
+  const q = url.searchParams.get('q')?.trim() ?? '';
+  if (!q) {
+    return error('Parámetro "q" requerido para buscar en ViX.', request, env, 400);
+  }
+  const rawType = url.searchParams.get('type')?.trim() ?? '';
+  if (rawType && rawType !== 'movie' && rawType !== 'series') {
+    return error('Parámetro "type" inválido. Usa "movie" o "series".', request, env, 400);
+  }
+  const rawLimit = Number(url.searchParams.get('limit') || 24);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(40, Math.floor(rawLimit))) : 24;
+  const after = url.searchParams.get('after')?.trim() || null;
+
+  try {
+    const res = await searchVixCatalog(q, {
+      limit,
+      after,
+      type: rawType as '' | 'movie' | 'series',
+    });
+    return json({ ok: true, query: q, ...res }, request, env, 200, {
+      'Cache-Control': 'public, max-age=120',
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return error(`No se pudo consultar ViX (${msg}).`, request, env, 502);
+  }
+}
+
+const ALLOWED_VIX_HUBS = new Set([
+  '/ondemand',
+  '/ondemand/peliculas',
+  '/ondemand/series',
+  '/ondemand/novelas',
+  '/ondemand/comedia',
+  '/ondemand/romance',
+  '/ondemand/cine',
+]);
+
+async function handleVixBrowseTool(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
+  }
+  const rawHub = url.searchParams.get('hub')?.trim() || '/ondemand';
+  const hub = ALLOWED_VIX_HUBS.has(rawHub) ? rawHub : '/ondemand';
+  const rawType = url.searchParams.get('type')?.trim() ?? '';
+  if (rawType && rawType !== 'movie' && rawType !== 'series') {
+    return error('Parámetro "type" inválido. Usa "movie" o "series".', request, env, 400);
+  }
+  const rawLimit = Number(url.searchParams.get('limit') || 36);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(80, Math.floor(rawLimit))) : 36;
+
+  try {
+    const items = await discoverVixCatalog({
+      hubs: [hub],
+      maxCarousels: 3,
+      maxCarouselPages: 1,
+      includeGenres: false,
+    });
+    const filtered = rawType ? items.filter((i) => i.type === rawType) : items;
+    return json({
+      ok: true,
+      hub,
+      total: filtered.length,
+      items: filtered.slice(0, limit),
+    }, request, env, 200, {
+      'Cache-Control': 'public, max-age=300',
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return error(`No se pudo explorar ViX (${msg}).`, request, env, 502);
+  }
+}
+
+async function handleVixImportTool(request: Request, env: Env): Promise<Response> {
+  const noStore = { 'Cache-Control': 'no-store' };
+  if (request.method !== 'POST') {
+    return methodNotAllowed('POST, OPTIONS', request, env);
+  }
+  const body = await parseJsonObject(request);
+  const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+  if (!rawUrl || !isVixUrl(rawUrl)) {
+    throw new CrudError('Envía una URL válida de ViX (ej. https://vix.com/es-es/detail/series-502).', 400);
+  }
+  const save = body.save === true;
+  const maxSeasons = typeof body.maxSeasons === 'number' && Number.isFinite(body.maxSeasons)
+    ? Math.max(0, Math.min(30, Math.floor(body.maxSeasons)))
+    : 20;
+
+  const preview = await previewTitleFromSourceUrl(rawUrl, { maxSeasons });
+  if (!save) {
+    return json({ ok: true, saved: false, title: preview }, request, env, 200, noStore);
+  }
+
+  const result = await upsertTitle(env, preview as unknown as Record<string, unknown>, {
+    mode: 'create',
+    allowOverwrite: true,
+  });
+  indexCache = null;
+  return json({
+    ok: true,
+    saved: true,
+    created: result.created,
+    title: result.title,
+    meta: result.meta,
+  }, request, env, result.created ? 201 : 200, noStore);
 }
 
 async function handleGenres(request: Request, env: Env): Promise<Response> {
@@ -861,15 +984,20 @@ async function serveEpisode(
 
     if (!resolvedFromCache) {
       const titleLoaded = await loadTitleRecord(env, 'series', slug);
+      const isVixTitle = Boolean(
+        titleLoaded?.title && (titleLoaded.title.source === 'vix' || isVixUrl(titleLoaded.title.url)),
+      );
       const fromTitle = titleLoaded?.title?.seasons
         ?.find((s) => s.number === season)
         ?.episodes.find((ep) => ep.number === episodeNumber);
       if (fromTitle) {
         episodeData = episodeData ?? fromTitle;
-        if (hasResolvedServers(fromTitle.servers)) {
+        if (hasResolvedServers(fromTitle.servers) || isVixTitle) {
           episodeData = fromTitle;
           resolvedFromCache = true;
         }
+      } else if (isVixTitle) {
+        return error('Episodio no encontrado en la serie de ViX.', request, env, 404);
       }
     }
   }
@@ -1050,7 +1178,8 @@ async function serveTitleServers(
   let imdbId: string | null = title?.imdbId ?? null;
   let cached = false;
 
-  if (!refresh && hasResolvedServers(servers)) {
+  const isVixMovie = Boolean(title && (title.source === 'vix' || isVixUrl(title.url)));
+  if ((!refresh && hasResolvedServers(servers)) || isVixMovie) {
     cached = true;
   } else {
     try {
@@ -1142,18 +1271,20 @@ async function routeRequest(
     if (!isRead) return methodNotAllowed('GET, HEAD, OPTIONS', request, env);
     return json({
       ok: true,
-      service: 'Pivote · Pelisplushd Catalog API',
-      version: '2.0.0',
+      service: 'Pivote · Multi-Source Catalog API (Pelisplushd + ViX)',
+      version: '2.1.0',
       mode: 'cms-studio-and-scraper',
+      sources: ['pelisplushd', 'vix', 'manual'],
       cors: '*',
       openAccess: true,
       storage: 'D1 + KV 64-shard (free plan)',
       endpoints: [
-        'GET /api/meta', 'GET /api/status', 'GET /api/search?q=&genre=&type=&year=&sort=', 'GET /api/genres',
+        'GET /api/meta', 'GET /api/status', 'GET /api/search?q=&genre=&type=&source=&year=&sort=', 'GET /api/genres',
         'GET /api/index', 'GET /api/catalog', 'GET /api/catalog/movies', 'GET /api/catalog/series',
         'GET /api/title/:type/:slug', 'PUT /api/title/:type/:slug', 'DELETE /api/title/:type/:slug',
         'POST /api/titles', 'POST /api/titles/bulk-delete',
         'POST /api/tools/resolve-embed', 'POST /api/tools/import-url',
+        'GET /api/tools/vix/search?q=', 'GET /api/tools/vix/browse?hub=', 'POST /api/tools/vix/import',
         'GET /api/title/:type/:slug/servers', 'GET /api/episode/:slug/:season/:episode',
         'GET /api/file/:name', 'GET /admin', 'POST /api/import',
         'POST /api/scrape', 'POST /api/scrape/:id/step', 'GET /api/scrape/:id',
@@ -1255,6 +1386,15 @@ async function routeRequest(
   }
   if (path === '/api/tools/import-url') {
     return handleImportUrlTool(request, env);
+  }
+  if (path === '/api/tools/vix/search') {
+    return handleVixSearchTool(request, env, url);
+  }
+  if (path === '/api/tools/vix/browse') {
+    return handleVixBrowseTool(request, env, url);
+  }
+  if (path === '/api/tools/vix/import') {
+    return handleVixImportTool(request, env);
   }
 
   const titleMatch = /^\/api\/title\/(movie|series)\/([^/]+)$/.exec(path);

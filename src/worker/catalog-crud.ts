@@ -11,9 +11,11 @@ import { shortHash } from '../core/html.ts';
 import { fetchText } from '../core/http.ts';
 import { parseDetail } from '../core/parse.ts';
 import { isEmbedAggregatorUrl, normalizeServerList, resolveServers } from '../core/servers.ts';
+import { fetchVixTitle, isVixUrl } from '../core/vix.ts';
 import {
   SCHEMA_VERSION,
   type CatalogMeta,
+  type CatalogSource,
   type Episode,
   type NamedRef,
   type Season,
@@ -52,6 +54,16 @@ export interface BulkDeleteResult {
   deletedCount: number;
   missingCount: number;
   meta: CatalogMeta;
+}
+
+/** Infiera la fuente de catálogo (vix, pelisplushd o manual) a partir de la URL. */
+export function inferSourceFromUrl(url: string | null | undefined, explicit?: unknown): CatalogSource {
+  if (explicit === 'vix' || explicit === 'pelisplushd' || explicit === 'manual') {
+    return explicit;
+  }
+  if (url && isVixUrl(url)) return 'vix';
+  if (url && /(?:^|\.)pelisplushd\.[a-z]{2,}/i.test(url)) return 'pelisplushd';
+  return 'manual';
 }
 
 /** Genera un slug limpio URL-safe a partir de cualquier título en español/inglés. */
@@ -165,16 +177,19 @@ function sanitizeServers(raw: unknown): StreamServer[] {
 
 function sanitizeSeasons(raw: unknown, seriesUrl: string): Season[] {
   if (!Array.isArray(raw)) return [];
-  const bySeason = new Map<number, Map<number, Episode>>();
+  const bySeason = new Map<number, { title: string | null; epMap: Map<number, Episode> }>();
 
   for (const sItem of raw) {
     if (!sItem || typeof sItem !== 'object') continue;
     const sRec = sItem as Record<string, unknown>;
     const sNum = Math.max(1, Math.floor(Number(sRec.number ?? 1) || 1));
-    let epMap = bySeason.get(sNum);
-    if (!epMap) {
-      epMap = new Map<number, Episode>();
-      bySeason.set(sNum, epMap);
+    const sTitle = cleanString(sRec.title, 120);
+    let bucket = bySeason.get(sNum);
+    if (!bucket) {
+      bucket = { title: sTitle, epMap: new Map<number, Episode>() };
+      bySeason.set(sNum, bucket);
+    } else if (sTitle && !bucket.title) {
+      bucket.title = sTitle;
     }
 
     const rawEps = Array.isArray(sRec.episodes) ? sRec.episodes : [];
@@ -195,19 +210,21 @@ function sanitizeSeasons(raw: unknown, seriesUrl: string): Season[] {
         duration: durationVal !== null && Number.isFinite(durationVal) && durationVal > 0 ? durationVal : null,
         premiere: Boolean(eRec.premiere),
         imdbId: cleanString(eRec.imdbId, 20),
+        ...(cleanString(eRec.externalId, 80) ? { externalId: cleanString(eRec.externalId, 80) } : {}),
         url: cleanUrl(eRec.url) || `${seriesUrl}${hash}`,
         hash,
         servers: sanitizeServers(eRec.servers),
       };
-      epMap.set(epNum, ep);
+      bucket.epMap.set(epNum, ep);
     }
   }
 
   return [...bySeason.entries()]
     .sort((a, b) => a[0] - b[0])
-    .map(([number, epMap]) => ({
+    .map(([number, bucket]) => ({
       number,
-      episodes: [...epMap.values()].sort((a, b) => a.number - b.number),
+      ...(bucket.title ? { title: bucket.title } : {}),
+      episodes: [...bucket.epMap.values()].sort((a, b) => a.number - b.number),
     }));
 }
 
@@ -317,10 +334,18 @@ export function sanitizeTitleInput(
     ? Math.floor(idVal as number)
     : Number.parseInt(shortHash(`${type}:${slug}`), 16);
 
+  const source = inferSourceFromUrl(url, raw.source ?? existing?.source);
+  const externalId = cleanString(raw.externalId ?? existing?.externalId, 80);
+  const rawTier = raw.accessTier ?? existing?.accessTier;
+  const accessTier: 'free' | 'premium' | null = rawTier === 'free' || rawTier === 'premium' ? rawTier : null;
+
   return {
     id,
     imdbId: imdbId ? imdbId.toLowerCase() : null,
     type,
+    source,
+    ...(externalId ? { externalId } : {}),
+    ...(accessTier ? { accessTier } : {}),
     slug,
     url,
     title,
@@ -358,6 +383,8 @@ export function titleToStub(t: Title): TitleStub {
   return {
     id: t.id,
     type: t.type,
+    source: inferSourceFromUrl(t.url, t.source),
+    ...(t.accessTier ? { accessTier: t.accessTier } : {}),
     slug: t.slug,
     url: t.url,
     title: t.title,
@@ -793,13 +820,35 @@ export async function bulkDeleteTitles(
   return { deletedCount, missingCount, meta };
 }
 
-/** Auto-completa una ficha (sin guardarla aún) extrayendo metadatos y servidores reales desde una URL de Pelisplushd. */
-export async function previewTitleFromSourceUrl(rawUrl: string): Promise<Title> {
+/**
+ * Auto-completa una ficha (sin guardarla aún) extrayendo metadatos, temporadas/episodios y servidores reales
+ * desde una URL de Pelisplushd o ViX (`https://vix.com/es-es/detail/series-502`, `/detail/video-...`).
+ */
+export async function previewTitleFromSourceUrl(
+  rawUrl: string,
+  options?: { maxSeasons?: number },
+): Promise<Title> {
   const url = cleanUrl(rawUrl);
   if (!url) throw new CrudError('URL inválida. Debe iniciar con http:// o https://.', 400);
+
+  if (isVixUrl(url)) {
+    try {
+      const vixTitle = await fetchVixTitle(url, {
+        maxSeasons: options?.maxSeasons ?? 20,
+        seasonConcurrency: 6,
+        fetchEpisodes: true,
+        timeoutMs: 12_000,
+      });
+      return sanitizeTitleInput(vixTitle as unknown as Record<string, unknown>);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new CrudError(`No se pudo extraer desde ViX: ${msg}`, 400);
+    }
+  }
+
   const parsedUrl = new URL(url);
   if (!/(?:^|\.)pelisplushd\.[a-z]{2,}$/i.test(parsedUrl.hostname)) {
-    throw new CrudError('Solo se permiten URLs de pelisplushd.bz/pelicula/... o /serie/...', 400);
+    throw new CrudError('Solo se permiten URLs de pelisplushd.bz (/pelicula/... o /serie/...) o vix.com (/detail/series-... o /detail/video-...).', 400);
   }
   const match = /^\/(pelicula|serie)\/([^/?#]+)/i.exec(parsedUrl.pathname);
   if (!match) {
@@ -825,6 +874,7 @@ export async function previewTitleFromSourceUrl(rawUrl: string): Promise<Title> 
     id: detail.id,
     imdbId,
     type,
+    source: 'pelisplushd',
     slug,
     url,
     title: detail.title || slug,

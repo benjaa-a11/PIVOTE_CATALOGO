@@ -7,6 +7,8 @@ export const SCHEMA_VERSION = '1.0.0' as const;
 
 export type TitleType = 'movie' | 'series';
 
+export type CatalogSource = 'pelisplushd' | 'vix' | 'manual';
+
 export interface NamedRef {
   name: string;
   slug?: string | null;
@@ -47,7 +49,7 @@ export interface StreamServer {
   kind?: ServerKind;
   /** Dominio limpio del servidor final (p. ej. voe.sx, hglink.to). */
   host?: string | null;
-  /** Identificador normalizado del proveedor (p. ej. vidhide, voe, streamwish). */
+  /** Identificador normalizado del proveedor (p. ej. vidhide, voe, streamwish, vix). */
   provider?: string | null;
 }
 
@@ -64,26 +66,36 @@ export interface Episode {
   url: string;
   hash: string;
   imdbId?: string | null;
+  /** ID externo de la fuente (p. ej. video:mcp:4732133 en ViX). */
+  externalId?: string | null;
   servers: StreamServer[];
 }
 
 export interface Season {
   number: number;
+  /** Nombre opcional de la temporada (p. ej. "Temporada 2025"). */
+  title?: string | null;
   episodes: Episode[];
 }
 
 export interface Title {
-  /** ID interno de Pelisplushd (data-views-item / API de episodios). */
+  /** ID interno de la fuente (Pelisplushd ID o ID numérico de ViX). */
   id: number;
   slug: string;
   type: TitleType;
+  /** Origen del registro (pelisplushd, vix o manual). */
+  source?: CatalogSource;
+  /** ID externo en la fuente (p. ej. series:mcp:502 o video:mcp:5035256 en ViX). */
+  externalId?: string | null;
+  /** Nivel de acceso cuando aplica (p. ej. free / premium en ViX). */
+  accessTier?: 'free' | 'premium' | null;
   title: string;
   originalTitle: string | null;
   imdbId?: string | null;
   year: number | null;
-  /** Fecha ISO completa cuando la fuente la expone (JSON-LD). */
+  /** Fecha ISO completa cuando la fuente la expone (JSON-LD / API). */
   releaseDate: string | null;
-  /** Minutos. La fuente no publica duración de películas: queda null. */
+  /** Minutos. La fuente no siempre publica duración: queda null. */
   duration: number | null;
   url: string;
   images: ImageSet;
@@ -120,6 +132,8 @@ export interface TitleStub {
   id: number;
   slug: string;
   type: TitleType;
+  source?: CatalogSource;
+  accessTier?: 'free' | 'premium' | null;
   title: string;
   year: number | null;
   rating: number | null;
